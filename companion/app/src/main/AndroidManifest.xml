@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Restart monitoring after a phone restart. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!--
+        Samsung Clock's alarm list. If One UI only grants it to privileged apps, the request is
+        simply not granted and the app falls back to Android's "next alarm" information.
+    -->
+    <uses-permission android:name="com.sec.android.app.clockpackage.permission.READ_ALARM" />
+    <!-- No INTERNET, no Bluetooth, no notification or accessibility access. -->
+
+    <queries>
+        <package android:name="com.sec.android.app.clockpackage" />
+        <package android:name="nodomain.freeyourgadget.gadgetbridge.alarma" />
+        <package android:name="nodomain.freeyourgadget.gadgetbridge" />
+        <package android:name="nodomain.freeyourgadget.gadgetbridge.nightly" />
+        <package android:name="nodomain.freeyourgadget.gadgetbridge.nightly_nopebble" />
+        <provider android:authorities="com.samsung.sec.android.clockpackage" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- System events only (not exported: the system can still deliver its own broadcasts). -->
+        <receiver
+            android:name=".EventReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.app.action.NEXT_ALARM_CLOCK_CHANGED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            Replies from Gadgetbridge; checked against the band MAC and the last request id.
+            Gadgetbridge declares no permission that could protect it. A forged reply can only
+            change what this app displays and when it retries; it cannot change any alarm.
+        -->
+        <receiver
+            android:name=".StatusReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="nodomain.freeyourgadget.gadgetbridge.action.SYNC_ALARMS_STATUS" />
+            </intent-filter>
+        </receiver>
+
+        <!-- adb test hooks; DUMP is held by the adb shell, not by ordinary apps. -->
+        <receiver
+            android:name=".DebugReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
+        <service
+            android:name=".SyncJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+    </application>
+</manifest>

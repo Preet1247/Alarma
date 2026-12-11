@@ -1,0 +1,52 @@
+# Reproducible build of both APKs with unit tests. Runs only when started by hand
+# (Actions tab -> "Build" -> Run workflow), so pushes do not use Actions minutes.
+name: Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  companion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Unit tests and APK
+        working-directory: companion
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alarma-sync
+          path: |
+            companion/app/build/outputs/apk/release/*.apk
+            companion/app/build/reports/
+          if-no-files-found: error
+
+  gadgetbridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch upstream, apply patches, build APK
+        run: ./gadgetbridge/build.sh "$RUNNER_TEMP/Gadgetbridge"
+      - name: Unit tests for the patched code
+        working-directory: ${{ runner.temp }}/Gadgetbridge
+        run: >
+          ./gradlew --no-daemon :app:testMainlineDebugUnitTest
+          --tests '*AlarmMirrorPlannerTest' --tests '*AlarmMirrorTest' --tests '*DeviceAlarmReceiverTest'
+          --tests '*XiaomiScheduleServiceTest' --tests '*BluetoothNameTest'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gadgetbridge-alarma
+          path: gadgetbridge/build/apk/*.apk
+          if-no-files-found: error

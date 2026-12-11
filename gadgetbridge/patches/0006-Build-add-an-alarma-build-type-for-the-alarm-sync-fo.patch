@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 17:10:42 +0000
+Subject: [PATCH 6/6] Build: add an "alarma" build type for the alarm-sync fork
+
+Installs next to the official app (application id suffix .alarma, own
+Pebble provider authority). Signed with the key given in the
+alarma_store_file/alarma_store_password/alarma_key_alias/alarma_key_password
+system properties, else with the debug key.
+
+Fork-only: not meant for upstream.
+---
+ app/build.gradle.kts                  | 25 +++++++++++++++++++++++++
+ app/src/alarma/res/values/strings.xml | 11 +++++++++++
+ 2 files changed, 36 insertions(+)
+ create mode 100644 app/src/alarma/res/values/strings.xml
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 1c7289b7..7bc55e42 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -114,6 +114,12 @@ android {
+     val nightlyKeyAlias = providers.systemProperty("nightly_key_alias")
+     val nightlyKeyPassword = providers.systemProperty("nightly_key_password")
+ 
++    // Alarma fork: optional signing key for the "alarma" build type, like the nightly key above
++    val alarmaStoreFile = providers.systemProperty("alarma_store_file")
++    val alarmaStorePassword = providers.systemProperty("alarma_store_password")
++    val alarmaKeyAlias = providers.systemProperty("alarma_key_alias")
++    val alarmaKeyPassword = providers.systemProperty("alarma_key_password")
++
+     signingConfigs {
+         create("nightly") {
+             if (nightlyStoreFile.isPresent) {
+@@ -123,6 +129,14 @@ android {
+                 keyPassword = nightlyKeyPassword.orNull
+             }
+         }
++        create("alarma") {
++            if (alarmaStoreFile.isPresent) {
++                storeFile = file(alarmaStoreFile.get())
++                storePassword = alarmaStorePassword.orNull
++                keyAlias = alarmaKeyAlias.orNull
++                keyPassword = alarmaKeyPassword.orNull
++            }
++        }
+     }
+ 
+     flavorDimensions.add("device_type")
+@@ -169,6 +183,17 @@ android {
+             applicationIdSuffix = ".nightly_nopebble"
+             signingConfig = nightlySigning
+         }
++
++        // Alarma fork: release build that installs next to the official app
++        create("alarma") {
++            initWith(getByName("release"))
++            applicationIdSuffix = ".alarma"
++            versionNameSuffix = "-alarma"
++            signingConfig = if (alarmaStoreFile.isPresent)
++                signingConfigs.getByName("alarma")
++            else
++                signingConfigs.getByName("debug")
++        }
+     }
+ }
+ 
+diff --git a/app/src/alarma/res/values/strings.xml b/app/src/alarma/res/values/strings.xml
+new file mode 100644
+index 00000000..e05ba119
+--- /dev/null
++++ b/app/src/alarma/res/values/strings.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Alarma fork build type: own application id, and its own Pebble provider authority so it can
++     be installed next to the official Gadgetbridge. -->
++<resources>
++    <string translatable="false" name="pebble_content_provider">com.getpebble.android.alarma.provider</string>
++    <string translatable="false" name="app_name">Gadgetbridge (Alarma)</string>
++    <string translatable="false" name="title_activity_controlcenter">Gadgetbridge (Alarma)</string>
++    <string translatable="false" name="about_activity_title">About Gadgetbridge (Alarma)</string>
++    <string translatable="false" name="about_description">Gadgetbridge with the Alarma alarm-sync patches (SYNC_ALARMS intent, Smart Band 10/11 alarm protocol). Unofficial build, not supported by the Gadgetbridge project.</string>
++    <string translatable="false" name="gadgetbridge_running">Gadgetbridge (Alarma) running</string>
++</resources>

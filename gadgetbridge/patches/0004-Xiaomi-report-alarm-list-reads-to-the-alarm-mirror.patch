@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 16:52:27 +0000
+Subject: [PATCH 4/6] Xiaomi: report alarm list reads to the alarm mirror
+
+Notify AlarmMirror when the alarm list is requested on connect and when it
+has been received, so that a stored third-party alarm list is applied once
+the database reflects the watch, and verified afterwards.
+
+On models without the Smart Band 10 protocol, creations were already read
+back after their acks. While an alarm list is mirrored for the device, also
+read back edits and deletions, so the mirror can confirm what the watch
+accepted. Behaviour without a mirrored list is unchanged.
+
+With the Smart Band 10 protocol, a lost alarm list request is repeated once
+after 30 seconds, and a list that arrives while queued changes are still
+awaiting acks is not reported, so the mirror does not plan against a stale
+list. If the watch reports alarm IDs outside its slots, the mirror is
+paused with a 'failed' status instead of creating alarms again, as the
+protocol variant may not match the device.
+---
+ .../externalevents/AlarmMirror.java           |  9 ++
+ .../services/XiaomiScheduleService.java       | 54 +++++++++--
+ .../services/XiaomiScheduleServiceTest.java   | 97 +++++++++++++++++++
+ 3 files changed, 153 insertions(+), 7 deletions(-)
+
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
+index 5c5b7eda..36d4bf49 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
+@@ -249,6 +249,15 @@ public final class AlarmMirror {
+         }
+     }
+ 
++    /**
++     * Whether a stored alarm list manages this device. Device support may then read the alarm
++     * list back after changes, so the result can be verified, where it otherwise would not.
++     */
++    public boolean isActive(@NonNull final GBDevice device) {
++        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
++        return prefs != null && prefs.getBoolean(PREF_ALLOWED, false) && prefs.getString(PREF_SPEC, null) != null;
++    }
++
+     /** Called by device support when it starts reading the alarm list from the device. */
+     public synchronized void onAlarmsFetchStarted(@NonNull final GBDevice device) {
+         final DeviceState state = stateFor(device);
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+index f68898fc..5dc53e6c 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+@@ -46,6 +46,7 @@ import nodomain.freeyourgadget.gadgetbridge.deviceevents.GBDeviceEventUpdatePref
+ import nodomain.freeyourgadget.gadgetbridge.entities.DaoSession;
+ import nodomain.freeyourgadget.gadgetbridge.entities.Device;
+ import nodomain.freeyourgadget.gadgetbridge.entities.User;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirror;
+ import nodomain.freeyourgadget.gadgetbridge.model.Alarm;
+ import nodomain.freeyourgadget.gadgetbridge.model.DeviceService;
+ import nodomain.freeyourgadget.gadgetbridge.model.Reminder;
+@@ -114,6 +115,8 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     private int alarmBatch = 0;
+     private int pendingAlarmAcks = 0;
+     private boolean alarmsReceived = false;
++    private int alarmListRequest = 0;
++    private boolean alarmListRetried = false;
+     private final Map<Integer, Alarm> pendingAlarms = new LinkedHashMap<>();
+     private int pendingReminderAcks = 0;
+ 
+@@ -188,6 +191,7 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         pendingReminderAcks = 0;
+ 
+         if (getCoordinator().supportsAlarms()) {
++            AlarmMirror.get().onAlarmsFetchStarted(getSupport().getDevice());
+             requestAlarms();
+         }
+         requestReminders();
+@@ -603,9 +607,8 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+                     .setSubtype(subtype)
+                     .setSchedule(schedule)
+                     .build();
+-            if (band10) {
+-                commands.add(command);
+-            } else {
++            commands.add(command);
++            if (!band10) {
+                 getSupport().sendCommand((watchAlarm == null ? "create" : "update") + " alarm " + alarm.getPosition(), command);
+             }
+         }
+@@ -624,15 +627,20 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+                     .setSubtype(CMD_ALARMS_DELETE)
+                     .setSchedule(schedule)
+                     .build();
+-            if (band10) {
+-                // Free slots before creating replacement alarms.
+-                commands.add(0, command);
+-            } else {
++            // Free slots before creating replacement alarms.
++            commands.add(0, command);
++            if (!band10) {
+                 getSupport().sendCommand("delete " + alarmsToDelete.size() + " unused alarms", command);
+             }
+         }
+ 
+         if (!band10) {
++            if (pendingAlarmAcks == 0 && !commands.isEmpty() && AlarmMirror.get().isActive(getSupport().getDevice())) {
++                // Created alarms are re-read once acknowledged (see handleCommand). When an alarm
++                // list is mirrored, read edits and deletions back as well, so the mirror can
++                // confirm what the watch accepted.
++                requestAlarms();
++            }
+             return;
+         }
+         // Count the entire batch before sending, since replies can arrive while it is queued.
+@@ -661,6 +669,22 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+             }
+             alarmTimeoutHandler.removeCallbacksAndMessages(null);
+             alarmsReceived = false;
++            // Changes are queued until the list arrives, so do not wait forever for a lost reply.
++            final int request = ++alarmListRequest;
++            alarmTimeoutHandler.postDelayed(() -> {
++                synchronized (XiaomiScheduleService.this) {
++                    if (request != alarmListRequest || alarmsReceived || pendingAlarmAcks > 0) {
++                        return;
++                    }
++                    if (alarmListRetried) {
++                        LOG.warn("Device did not report its alarms; alarm changes stay queued");
++                        return;
++                    }
++                    LOG.warn("Device did not report its alarms, asking again");
++                    alarmListRetried = true;
++                    requestAlarms();
++                }
++            }, ALARM_ACK_TIMEOUT_MS);
+         }
+         getSupport().sendCommand("get alarms", COMMAND_TYPE, CMD_ALARMS_GET);
+     }
+@@ -679,12 +703,14 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
+ 
+         watchAlarms.clear();
++        final List<Integer> ignoredIds = new ArrayList<>();
+         for (final var alarm : alarms.getAlarmList()) {
+             final nodomain.freeyourgadget.gadgetbridge.entities.Alarm gbAlarm = new nodomain.freeyourgadget.gadgetbridge.entities.Alarm();
+             gbAlarm.setUnused(false); // If the band sent it, it's not unused
+             final int position = alarm.getId() - (band10 ? 0 : 1);
+             if (band10 && (position < 0 || position >= alarms.getMaxAlarms())) {
+                 LOG.warn("Ignoring alarm ID {} outside the device's alarm slots", alarm.getId());
++                ignoredIds.add(alarm.getId());
+                 continue;
+             }
+             gbAlarm.setPosition(position);
+@@ -755,12 +781,26 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+ 
+         if (band10) {
+             alarmsReceived = true;
++            alarmListRetried = false;
+             if (!pendingAlarms.isEmpty()) {
+                 final ArrayList<Alarm> queuedAlarms = new ArrayList<>(pendingAlarms.values());
+                 pendingAlarms.clear();
+                 sendAlarms(queuedAlarms);
+             }
+         }
++
++        if (!ignoredIds.isEmpty()) {
++            // Alarms the database cannot represent would be invisible to an alarm mirror, which
++            // would then keep creating replacements for them.
++            AlarmMirror.get().onDeviceProblem(getSupport().getContext(), getSupport().getDevice(),
++                    "The device reported alarm IDs " + ignoredIds + " outside its " + alarms.getMaxAlarms()
++                            + " alarm slots; the alarm protocol variant may not match this device");
++        } else if (band10 && pendingAlarmAcks > 0) {
++            // Queued changes were just sent; the database matches the device again after their read-back.
++            LOG.debug("Alarm mirror check deferred until the queued changes are read back");
++        } else {
++            AlarmMirror.get().onAlarmsFetched(getSupport().getContext(), getSupport().getDevice());
++        }
+     }
+ 
+     private boolean alarmsEqual(final Alarm alarm1, final Alarm alarm2) {
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
+index 8f195c34..05791c76 100644
+--- a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
+@@ -22,6 +22,8 @@ import static org.junit.Assert.assertFalse;
+ import static org.junit.Assert.assertTrue;
+ import static org.robolectric.Shadows.shadowOf;
+ 
++import android.app.Application;
++import android.content.Intent;
+ import android.os.Looper;
+ 
+ import org.junit.Test;
+@@ -30,6 +32,7 @@ import java.time.Duration;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
++import nodomain.freeyourgadget.gadgetbridge.GBApplication;
+ import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
+ import nodomain.freeyourgadget.gadgetbridge.entities.Alarm;
+ import nodomain.freeyourgadget.gadgetbridge.model.DeviceType;
+@@ -152,6 +155,100 @@ public class XiaomiScheduleServiceTest extends XiaomiServiceTestBase {
+         }
+     }
+ 
++    @Test
++    public void legacyEditsAreReadBackWhileAnAlarmListIsMirrored() {
++        useDevice(DeviceType.MIBAND9);
++        // a mirrored list (see AlarmMirror) that matches the watch, so reading it back changes nothing
++        GBApplication.getDeviceSpecificSharedPrefs(device.getAddress()).edit()
++                .putBoolean("third_party_apps_set_alarms", true)
++                .putString("third_party_alarm_mirror",
++                        "[{\"hour\":7,\"minute\":13,\"days\":[],\"enabled\":true,\"title\":\"\"}]")
++                .apply();
++        receive(watchAlarm(1, 13, true));
++        localAlarms().forEach(DBHelper::store);
++        receive(watchAlarm(1, 13, true));
++        sent.clear();
++        final ArrayList<Alarm> alarms = localAlarms();
++        alarms.get(0).setEnabled(false);
++        service.onSetAlarms(alarms);
++        assertEquals(2, sent.size());
++        assertEquals(2, sent.get(0).getSubtype());
++        assertEquals(1, sent.get(0).getSchedule().getEditAlarm().getId());
++        assertEquals("edit is read back", 0, sent.get(1).getSubtype());
++    }
++
++    private void mirror(final String json) {
++        GBApplication.getDeviceSpecificSharedPrefs(device.getAddress()).edit()
++                .putBoolean("third_party_apps_set_alarms", true)
++                .putString("third_party_alarm_mirror", json)
++                .putString("third_party_alarm_mirror_request_id", "req")
++                .putString("third_party_alarm_mirror_reply_package", "com.example.alarmsync")
++                .apply();
++    }
++
++    private List<Intent> mirrorStatuses() {
++        final List<Intent> result = new ArrayList<>();
++        for (final Intent intent : shadowOf((Application) app).getBroadcastIntents()) {
++            if ("nodomain.freeyourgadget.gadgetbridge.action.SYNC_ALARMS_STATUS".equals(intent.getAction())) {
++                result.add(intent);
++            }
++        }
++        return result;
++    }
++
++    @Test
++    public void alarmIdsOutsideTheSlotsPauseTheAlarmMirror() {
++        useDevice(DeviceType.MIBAND10);
++        mirror("[{\"hour\":7,\"minute\":30,\"days\":[],\"enabled\":true,\"title\":\"\"}]");
++        receive(watchAlarm(10, 13, true)); // 10 slots: IDs 0..9
++        final List<Intent> statuses = mirrorStatuses();
++        assertFalse(statuses.isEmpty());
++        assertEquals("failed", statuses.get(statuses.size() - 1).getStringExtra("status"));
++        assertTrue(statuses.get(statuses.size() - 1).getStringExtra("message").contains("[10]"));
++    }
++
++    @Test
++    public void lostAlarmListIsRequestedOnceMore() {
++        useDevice(DeviceType.MIBAND10);
++        service.requestAlarms();
++        onlyCommand(0);
++        sent.clear();
++        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++        onlyCommand(0);
++        sent.clear();
++        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(90));
++        assertTrue("asks again only once", sent.isEmpty());
++        receive(watchAlarm(0, 13, true));
++        service.requestAlarms();
++        sent.clear();
++        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++        assertEquals("the retry is available again after a list arrived", 1, sent.size());
++    }
++
++    @Test
++    public void alarmMirrorWaitsForQueuedChangesToBeReadBack() {
++        useDevice(DeviceType.MIBAND10);
++        mirror("[{\"hour\":7,\"minute\":11,\"days\":[],\"enabled\":true,\"title\":\"\"}]");
++        receive(watchAlarm(0, 10, true));
++        final ArrayList<Alarm> alarms = localAlarms();
++        alarms.get(0).setMinute(11);
++        service.requestAlarms();
++        sent.clear();
++        service.onSetAlarms(alarms);
++        assertTrue("queued until the alarm list arrives", sent.isEmpty());
++
++        final int before = mirrorStatuses().size();
++        receive(watchAlarm(0, 10, true));
++        onlyCommand(2);
++        assertEquals("not compared while the queued edit is unconfirmed", before, mirrorStatuses().size());
++
++        sent.clear();
++        acknowledge(2);
++        onlyCommand(0);
++        receive(watchAlarm(0, 11, true));
++        assertEquals(before + 1, mirrorStatuses().size());
++    }
++
+     @Test
+     public void creationBatchWaitsForRepliesAndRecoversFromMissingReplies() {
+         for (final boolean repliesArrive : new boolean[]{true, false}) {

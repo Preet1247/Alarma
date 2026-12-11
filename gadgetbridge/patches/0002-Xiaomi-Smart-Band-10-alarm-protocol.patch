@@ -1,0 +1,880 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 16:50:23 +0000
+Subject: [PATCH 2/6] Xiaomi: Smart Band 10 alarm protocol
+
+Alarm-related parts of the open upstream pull request #6910 by Ulveon
+(https://codeberg.org/Freeyourgadget/Gadgetbridge/pulls/6910), adapted to
+the current tree. Display-item changes from that PR are not included.
+
+Smart Band 10 was observed (Mi Fitness capture, M2459B1) to use zero-based
+alarm IDs, to acknowledge edits and deletions, and to toggle alarms with
+17:5. Changes are batched, acknowledgements counted, the alarm list re-read
+afterwards, and changes queued until the list has been received.
+
+Smart Band 11 inherits this through MiBand10Coordinator. Its variant is not
+confirmed on hardware, so the protocol can be overridden per device with
+the xiaomi_alarm_protocol preference (band10 / legacy), which can be set
+through the SET_DEVICE_SETTING intent API.
+---
+ .../src/main/proto/xiaomi/wear_clock.proto    |   7 +-
+ .../devices/xiaomi/XiaomiCoordinator.java     |  28 ++
+ .../xiaomi/watches/MiBand10Coordinator.java   |   7 +
+ .../service/devices/xiaomi/XiaomiSupport.java |   3 +
+ .../services/XiaomiScheduleService.java       | 238 ++++++++++++---
+ .../devices/xiaomi/XiaomiServiceTestBase.java |  62 ++++
+ .../services/XiaomiScheduleServiceTest.java   | 287 ++++++++++++++++++
+ 7 files changed, 592 insertions(+), 40 deletions(-)
+ create mode 100644 app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiServiceTestBase.java
+ create mode 100644 app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
+
+diff --git a/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto b/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
+index b5889d72..8fbbe0de 100644
+--- a/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
++++ b/GBProtobufGenerator/src/main/proto/xiaomi/wear_clock.proto
+@@ -9,7 +9,8 @@ message Schedule {
+   optional Alarms alarms = 1;
+   // 17, 1
+   optional AlarmDetails createAlarm = 2;
+-  // 17, 3 -> returns 17, 5
++  // Observed on Smart Band 10: 17, 2 edits an alarm. 17, 5 disables it.
++  // Other models were not verified in this capture.
+   optional AlarmInfo editAlarm = 3;
+ 
+   optional uint32 ackId = 4; // id of created or edited alarm and reminder
+@@ -46,7 +47,9 @@ message Alarms {
+ }
+ 
+ message AlarmInfo {
+-  optional uint32 id = 1; // starts at 1
++  // ID 0 was observed on Smart Band 10.
++  // This capture does not verify the ID conventions of other models.
++  optional uint32 id = 1;
+   optional AlarmDetails alarmDetails = 2;
+ }
+ 
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
+index ab068d12..6565326a 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/XiaomiCoordinator.java
+@@ -805,4 +805,32 @@ public abstract class XiaomiCoordinator extends AbstractBLEDeviceCoordinator {
+     public boolean supportsAlarms() {
+         return true;
+     }
++
++    /** Per-device override of {@link #usesBand10AlarmProtocol()}: "band10", "legacy", or unset. */
++    public static final String PREF_ALARM_PROTOCOL = "xiaomi_alarm_protocol";
++
++    /**
++     * Whether alarms use the variant observed on Smart Band 10: zero-based IDs, acknowledged
++     * edits and deletions, and 17:5 to toggle. Keep other models on their existing alarm protocol
++     * until device evidence is available.
++     */
++    public boolean usesBand10AlarmProtocol() {
++        return false;
++    }
++
++    /**
++     * {@link #usesBand10AlarmProtocol()}, unless overridden by the {@link #PREF_ALARM_PROTOCOL}
++     * device preference. The override allows checking models whose variant is not yet confirmed
++     * (e.g. Smart Band 11) without a new build; it takes effect on the next connection.
++     */
++    public boolean usesBand10AlarmProtocol(@NonNull final GBDevice device) {
++        final String override = getPrefs(device).getString(PREF_ALARM_PROTOCOL, "");
++        if ("band10".equals(override)) {
++            return true;
++        }
++        if ("legacy".equals(override)) {
++            return false;
++        }
++        return usesBand10AlarmProtocol();
++    }
+ }
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand10Coordinator.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand10Coordinator.java
+index 283ad6b6..d4894368 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand10Coordinator.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand10Coordinator.java
+@@ -48,6 +48,13 @@ public class MiBand10Coordinator extends XiaomiCoordinator {
+         return ConnectionType.BT_CLASSIC;
+     }
+ 
++    // Zero-based IDs and 17:5 for disabling were observed on Band 10 (M2459B1) only.
++    // Smart Band 11 inherits this; it can be switched per device, see XiaomiCoordinator.PREF_ALARM_PROTOCOL.
++    @Override
++    public boolean usesBand10AlarmProtocol() {
++        return true;
++    }
++
+     @Override
+     public DeviceCoordinator.DeviceKind getDeviceKind(@NonNull GBDevice device) {
+         return DeviceCoordinator.DeviceKind.FITNESS_BAND;
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiSupport.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiSupport.java
+index 4121ea6d..9a81c8f5 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiSupport.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiSupport.java
+@@ -413,6 +413,9 @@ public class XiaomiSupport extends AbstractBluetoothDeviceSupport {
+ 
+     @Override
+     public void onFetchRecordedData(final int dataTypes) {
++        if (getCoordinator().usesBand10AlarmProtocol(getDevice())) {
++            scheduleService.requestAlarms();
++        }
+         healthService.onFetchRecordedData(dataTypes);
+     }
+ 
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+index dd85f133..f68898fc 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleService.java
+@@ -17,6 +17,8 @@
+ package nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.services;
+ 
+ import android.content.Intent;
++import android.os.Handler;
++import android.os.Looper;
+ 
+ import androidx.localbroadcastmanager.content.LocalBroadcastManager;
+ 
+@@ -29,6 +31,7 @@ import java.util.Date;
+ import java.util.GregorianCalendar;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+@@ -71,6 +74,8 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     private static final int CMD_ALARMS_CREATE = 1;
+     private static final int CMD_ALARMS_EDIT = 2;
+     private static final int CMD_ALARMS_DELETE = 4;
++    // Observed for disabling alarms on Smart Band 10. Sending requires a coordinator override.
++    private static final int CMD_ALARMS_TOGGLE = 5;
+     private static final int CMD_SLEEP_MODE_GET = 8;
+     private static final int CMD_SLEEP_MODE_SET = 9;
+     private static final int CMD_WORLD_CLOCKS_GET = 10;
+@@ -89,6 +94,9 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     private static final int ALARM_SMART = 1;
+     private static final int ALARM_NORMAL = 2;
+ 
++    // Provisional recovery interval for Band 10, not measured from protocol captures.
++    private static final long ALARM_ACK_TIMEOUT_MS = 30_000;
++
+     // Reminders created by this service will have this prefix
+     private static final String REMINDER_DB_PREFIX = "xiaomi_";
+ 
+@@ -98,12 +106,15 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         // TODO map everything
+     }};
+ 
+-    // Map of alarm position to Alarm/Reminder, as returned by the watch, indexed by GB position (0-indexed),
+-    // does NOT match the ID returned by the watch, but should be offset by 1
++    // Alarm state is guarded by this service's monitor. Watch alarms use zero-based GB slots.
+     private final Map<Integer, Alarm> watchAlarms = new HashMap<>();
+     private final Map<String, Reminder> watchReminders = new HashMap<>();
+ 
++    private final Handler alarmTimeoutHandler = new Handler(Looper.getMainLooper());
++    private int alarmBatch = 0;
+     private int pendingAlarmAcks = 0;
++    private boolean alarmsReceived = false;
++    private final Map<Integer, Alarm> pendingAlarms = new LinkedHashMap<>();
+     private int pendingReminderAcks = 0;
+ 
+     public XiaomiScheduleService(final XiaomiSupport support) {
+@@ -111,18 +122,33 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     }
+ 
+     @Override
+-    public void handleCommand(final XiaomiProto.Command cmd) {
++    public synchronized void handleCommand(final XiaomiProto.Command cmd) {
+         switch (cmd.getSubtype()) {
+             case CMD_ALARMS_GET:
+                 handleAlarms(cmd.getSchedule().getAlarms());
+                 return;
+             case CMD_ALARMS_CREATE:
+-                if (pendingAlarmAcks > 0) {
+-                    pendingAlarmAcks--;
++                if (!getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice())) {
++                    if (pendingAlarmAcks > 0) {
++                        pendingAlarmAcks--;
++                    }
++                    LOG.debug("Got alarms create ack, remaining {}", pendingAlarmAcks);
++                    if (pendingAlarmAcks <= 0) {
++                        LOG.debug("Requesting alarms after all acks");
++                        requestAlarms();
++                    }
++                    return;
++                }
++            case CMD_ALARMS_EDIT:
++            case CMD_ALARMS_DELETE:
++            case CMD_ALARMS_TOGGLE:
++                if (!getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice())) {
++                    break;
++                }
++                if (cmd.getStatus() != 0) {
++                    LOG.warn("Alarm command {} failed with status {}", cmd.getSubtype(), cmd.getStatus());
+                 }
+-                LOG.debug("Got alarms create ack, remaining {}", pendingAlarmAcks);
+-                if (pendingAlarmAcks <= 0) {
+-                    LOG.debug("Requesting alarms after all acks");
++                if (pendingAlarmAcks > 0 && --pendingAlarmAcks == 0) {
+                     requestAlarms();
+                 }
+                 return;
+@@ -154,7 +180,8 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     }
+ 
+     @Override
+-    public void initialize() {
++    public synchronized void initialize() {
++        onDisconnect();
+         watchAlarms.clear();
+         watchReminders.clear();
+         pendingAlarmAcks = 0;
+@@ -168,6 +195,22 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         getSupport().sendCommand("get sleep mode", COMMAND_TYPE, CMD_SLEEP_MODE_GET);
+     }
+ 
++    @Override
++    public synchronized void onDisconnect() {
++        if (!getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice())) {
++            return;
++        }
++        alarmTimeoutHandler.removeCallbacksAndMessages(null);
++        pendingAlarmAcks = 0;
++        alarmsReceived = false;
++        pendingAlarms.clear();
++    }
++
++    @Override
++    public void dispose() {
++        onDisconnect();
++    }
++
+     @Override
+     public boolean onSendConfiguration(final String config, final Prefs prefs) {
+         switch (config) {
+@@ -437,9 +480,42 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+     }
+ 
+     public void onSetAlarms(final ArrayList<? extends Alarm> alarms) {
+-        final List<Integer> alarmsToDelete = new ArrayList<>();
++        if (!getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice())) {
++            sendAlarms(alarms);
++            return;
++        }
++        // Copy before publishing: device replies can arrive on a different thread.
++        final ArrayList<Alarm> snapshot = new ArrayList<>();
++        for (final Alarm alarm : alarms) {
++            final var copy = new nodomain.freeyourgadget.gadgetbridge.entities.Alarm();
++            copy.setPosition(alarm.getPosition());
++            // External alarm intents can enable an empty slot without clearing its unused flag.
++            copy.setUnused(alarm.getUnused() && !alarm.getEnabled());
++            copy.setEnabled(alarm.getEnabled());
++            copy.setSmartWakeup(alarm.getSmartWakeup());
++            copy.setHour(alarm.getHour());
++            copy.setMinute(alarm.getMinute());
++            copy.setRepetition(alarm.getRepetition());
++            snapshot.add(copy);
++        }
++        sendAlarms(snapshot);
++    }
+ 
+-        pendingAlarmAcks = 0;
++    private synchronized void sendAlarms(final ArrayList<? extends Alarm> alarms) {
++        final boolean band10 = getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice());
++        if (band10 && (!alarmsReceived || pendingAlarmAcks > 0)) {
++            // Partial updates, such as Sleep as Android, must preserve other pending slots.
++            for (final Alarm alarm : alarms) {
++                pendingAlarms.put(alarm.getPosition(), alarm);
++            }
++            return;
++        }
++        final List<Integer> alarmsToDelete = new ArrayList<>();
++        final List<XiaomiProto.Command> commands = new ArrayList<>();
++        final int alarmIdOffset = band10 ? 0 : 1;
++        if (!band10) {
++            pendingAlarmAcks = 0;
++        }
+ 
+         for (final Alarm alarm : alarms) {
+             final Alarm watchAlarm = watchAlarms.get(alarm.getPosition());
+@@ -452,8 +528,10 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+ 
+             if (alarm.getUnused() && watchAlarm != null) {
+                 // Delete from watch
+-                alarmsToDelete.add(watchAlarm.getPosition() + 1); // watch positions, not GB
+-                watchAlarms.remove(alarm.getPosition());
++                alarmsToDelete.add(watchAlarm.getPosition() + alarmIdOffset);
++                if (!band10) {
++                    watchAlarms.remove(alarm.getPosition());
++                }
+                 LOG.debug("Delete alarm {} from watch", alarm.getPosition());
+                 continue;
+             }
+@@ -491,28 +569,45 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+             if (watchAlarm != null) {
+                 // update existing alarm
+                 LOG.debug("Update alarm {}", alarm.getPosition());
+-                watchAlarms.put(alarm.getPosition(), alarm);
++                if (!band10) {
++                    watchAlarms.put(alarm.getPosition(), alarm);
++                }
+                 schedule.setEditAlarm(
+                     AlarmInfo.newBuilder()
+-                        .setId(alarm.getPosition() + 1)
++                        .setId(alarm.getPosition() + alarmIdOffset)
+                         .setAlarmDetails(alarmDetails)
+                         .build()
+                 );
+             } else {
+                 LOG.debug("Create alarm {}", alarm.getPosition());
+                 // watchAlarms will be updated later, since we don't know the correct ID here
+-                pendingAlarmAcks++;
++                if (!band10) {
++                    pendingAlarmAcks++;
++                }
+                 schedule.setCreateAlarm(alarmDetails);
+             }
+ 
+-            getSupport().sendCommand(
+-                    (watchAlarm == null ? "create" : "update") + " alarm " + alarm.getPosition(),
+-                    XiaomiProto.Command.newBuilder()
+-                            .setType(COMMAND_TYPE)
+-                            .setSubtype(watchAlarm == null ? CMD_ALARMS_CREATE : CMD_ALARMS_EDIT)
+-                            .setSchedule(schedule)
+-                            .build()
+-            );
++            final int subtype;
++            if (watchAlarm == null) {
++                subtype = CMD_ALARMS_CREATE;
++            } else if (band10 &&
++                    alarm.getEnabled() != watchAlarm.getEnabled() &&
++                    alarmSettingsEqual(alarm, watchAlarm)) {
++                subtype = CMD_ALARMS_TOGGLE;
++            } else {
++                subtype = CMD_ALARMS_EDIT;
++            }
++
++            final XiaomiProto.Command command = XiaomiProto.Command.newBuilder()
++                    .setType(COMMAND_TYPE)
++                    .setSubtype(subtype)
++                    .setSchedule(schedule)
++                    .build();
++            if (band10) {
++                commands.add(command);
++            } else {
++                getSupport().sendCommand((watchAlarm == null ? "create" : "update") + " alarm " + alarm.getPosition(), command);
++            }
+         }
+ 
+         if (!alarmsToDelete.isEmpty()) {
+@@ -524,22 +619,58 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+                     .setDeleteAlarm(alarmDelete)
+                     .build();
+ 
+-            getSupport().sendCommand(
+-                    "delete " + alarmsToDelete.size() + " unused alarms",
+-                    XiaomiProto.Command.newBuilder()
+-                            .setType(COMMAND_TYPE)
+-                            .setSubtype(CMD_ALARMS_DELETE)
+-                            .setSchedule(schedule)
+-                            .build()
+-            );
++            final XiaomiProto.Command command = XiaomiProto.Command.newBuilder()
++                    .setType(COMMAND_TYPE)
++                    .setSubtype(CMD_ALARMS_DELETE)
++                    .setSchedule(schedule)
++                    .build();
++            if (band10) {
++                // Free slots before creating replacement alarms.
++                commands.add(0, command);
++            } else {
++                getSupport().sendCommand("delete " + alarmsToDelete.size() + " unused alarms", command);
++            }
++        }
++
++        if (!band10) {
++            return;
++        }
++        // Count the entire batch before sending, since replies can arrive while it is queued.
++        pendingAlarmAcks = commands.size();
++        if (pendingAlarmAcks > 0) {
++            final int batch = ++alarmBatch;
++            alarmTimeoutHandler.postDelayed(() -> {
++                synchronized (XiaomiScheduleService.this) {
++                    if (batch == alarmBatch && pendingAlarmAcks > 0) {
++                        LOG.warn("Alarm acknowledgements timed out, requesting device state");
++                        pendingAlarmAcks = 0;
++                        requestAlarms();
++                    }
++                }
++            }, ALARM_ACK_TIMEOUT_MS);
++        }
++        for (final XiaomiProto.Command command : commands) {
++            getSupport().sendCommand("set alarms", command);
+         }
+     }
+ 
+-    public void requestAlarms() {
++    public synchronized void requestAlarms() {
++        if (getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice())) {
++            if (pendingAlarmAcks > 0) {
++                return; // The batch completion or timeout will request the current list.
++            }
++            alarmTimeoutHandler.removeCallbacksAndMessages(null);
++            alarmsReceived = false;
++        }
+         getSupport().sendCommand("get alarms", COMMAND_TYPE, CMD_ALARMS_GET);
+     }
+ 
+-    public void handleAlarms(final nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.Alarms alarms) {
++    public synchronized void handleAlarms(final nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.Alarms alarms) {
++        final boolean band10 = getCoordinator().usesBand10AlarmProtocol(getSupport().getDevice());
++        if (band10 && pendingAlarmAcks > 0) {
++            LOG.debug("Ignoring alarm list while {} changes await acknowledgement", pendingAlarmAcks);
++            return;
++        }
+         LOG.debug("Got {} alarms from the watch", alarms.getAlarmCount());
+ 
+         final GBDeviceEventUpdatePreferences eventUpdatePreferences = new GBDeviceEventUpdatePreferences()
+@@ -551,7 +682,12 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+         for (final var alarm : alarms.getAlarmList()) {
+             final nodomain.freeyourgadget.gadgetbridge.entities.Alarm gbAlarm = new nodomain.freeyourgadget.gadgetbridge.entities.Alarm();
+             gbAlarm.setUnused(false); // If the band sent it, it's not unused
+-            gbAlarm.setPosition(alarm.getId() - 1); // band id starts at 1
++            final int position = alarm.getId() - (band10 ? 0 : 1);
++            if (band10 && (position < 0 || position >= alarms.getMaxAlarms())) {
++                LOG.warn("Ignoring alarm ID {} outside the device's alarm slots", alarm.getId());
++                continue;
++            }
++            gbAlarm.setPosition(position);
+             gbAlarm.setEnabled(alarm.getAlarmDetails().getEnabled());
+             gbAlarm.setSmartWakeup(alarm.getAlarmDetails().getSmart() == ALARM_SMART);
+             gbAlarm.setHour(alarm.getAlarmDetails().getTime().getHour());
+@@ -571,7 +707,15 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+             watchAlarms.put(gbAlarm.getPosition(), gbAlarm);
+         }
+ 
++        // Band 10 readback initializes all slots without changing shared database defaults.
+         final List<nodomain.freeyourgadget.gadgetbridge.entities.Alarm> dbAlarms = DBHelper.getAlarms(getSupport().getDevice());
++        final Set<Integer> storedPositions = new HashSet<>();
++        if (band10) {
++            for (final Alarm alarm : dbAlarms) {
++                storedPositions.add(alarm.getPosition());
++            }
++            DBHelper.fillMissingAlarms(getSupport().getDevice(), dbAlarms);
++        }
+         int numUpdatedAlarms = 0;
+ 
+         for (nodomain.freeyourgadget.gadgetbridge.entities.Alarm alarm : dbAlarms) {
+@@ -579,8 +723,10 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+             final Alarm updatedAlarm = watchAlarms.get(pos);
+ 
+             final boolean alarmNeedsUpdate;
+-            if (updatedAlarm == null) {
+-                alarmNeedsUpdate = !alarm.getUnused();
++            if (band10 && !storedPositions.contains(pos)) {
++                alarmNeedsUpdate = true;
++            } else if (updatedAlarm == null) {
++                alarmNeedsUpdate = !alarm.getUnused() || (band10 && alarm.getEnabled());
+             } else {
+                 alarmNeedsUpdate = !alarmsEqual(alarm, updatedAlarm);
+             }
+@@ -588,6 +734,9 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+                 numUpdatedAlarms++;
+                 LOG.info("Updating alarm index={}, unused={}", pos, updatedAlarm == null);
+                 alarm.setUnused(updatedAlarm == null);
++                if (band10 && updatedAlarm == null) {
++                    alarm.setEnabled(false);
++                }
+                 if (updatedAlarm != null) {
+                     alarm.setEnabled(updatedAlarm.getEnabled());
+                     alarm.setSmartWakeup(updatedAlarm.getSmartWakeup());
+@@ -603,12 +752,25 @@ public class XiaomiScheduleService extends AbstractXiaomiService {
+             final Intent intent = new Intent(DeviceService.ACTION_SAVE_ALARMS);
+             LocalBroadcastManager.getInstance(getSupport().getContext()).sendBroadcast(intent);
+         }
++
++        if (band10) {
++            alarmsReceived = true;
++            if (!pendingAlarms.isEmpty()) {
++                final ArrayList<Alarm> queuedAlarms = new ArrayList<>(pendingAlarms.values());
++                pendingAlarms.clear();
++                sendAlarms(queuedAlarms);
++            }
++        }
+     }
+ 
+     private boolean alarmsEqual(final Alarm alarm1, final Alarm alarm2) {
+         return alarm1.getUnused() == alarm2.getUnused() &&
+                 alarm1.getEnabled() == alarm2.getEnabled() &&
+-                alarm1.getSmartWakeup() == alarm2.getSmartWakeup() &&
++                alarmSettingsEqual(alarm1, alarm2);
++    }
++
++    private boolean alarmSettingsEqual(final Alarm alarm1, final Alarm alarm2) {
++        return alarm1.getSmartWakeup() == alarm2.getSmartWakeup() &&
+                 alarm1.getHour() == alarm2.getHour() &&
+                 alarm1.getMinute() == alarm2.getMinute() &&
+                 alarm1.getRepetition() == alarm2.getRepetition();
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiServiceTestBase.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiServiceTestBase.java
+new file mode 100644
+index 00000000..d4a24351
+--- /dev/null
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/XiaomiServiceTestBase.java
+@@ -0,0 +1,62 @@
++/*  Copyright (C) 2026 Ulveon
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++
++package nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi;
++
++import org.junit.Before;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import nodomain.freeyourgadget.gadgetbridge.GBApplication;
++import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
++import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
++import nodomain.freeyourgadget.gadgetbridge.model.DeviceType;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto;
++import nodomain.freeyourgadget.gadgetbridge.test.TestBase;
++
++public abstract class XiaomiServiceTestBase extends TestBase {
++    protected GBDevice device;
++    protected XiaomiSupport support;
++    protected final List<XiaomiProto.Command> sent = new ArrayList<>();
++
++    @Before
++    public void setUpXiaomi() {
++        useDevice(DeviceType.MIBAND10);
++    }
++
++    protected void useDevice(final DeviceType type) {
++        device = new GBDevice("00:00:00:00:00:10", "Test band", "Test band", "Test folder", type);
++        device.setFirmwareVersion("test");
++        DBHelper.getDevice(device, daoSession);
++        GBApplication.getDeviceSpecificSharedPrefs(device.getAddress()).edit().clear().commit();
++        support = new RecordingSupport();
++        sent.clear();
++    }
++
++    private class RecordingSupport extends XiaomiSupport {
++        RecordingSupport() {
++            // no Bluetooth adapter: commands are recorded instead of sent
++            setContext(device, (android.bluetooth.BluetoothAdapter) null, XiaomiServiceTestBase.this.getContext());
++        }
++
++        @Override
++        public void sendCommand(final String taskName, final XiaomiProto.Command command) {
++            sent.add(command);
++        }
++    }
++}
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
+new file mode 100644
+index 00000000..8f195c34
+--- /dev/null
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/service/devices/xiaomi/services/XiaomiScheduleServiceTest.java
+@@ -0,0 +1,287 @@
++/*  Copyright (C) 2026 Ulveon
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++
++package nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.services;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++import static org.robolectric.Shadows.shadowOf;
++
++import android.os.Looper;
++
++import org.junit.Test;
++
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.List;
++
++import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
++import nodomain.freeyourgadget.gadgetbridge.entities.Alarm;
++import nodomain.freeyourgadget.gadgetbridge.model.DeviceType;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.AlarmDetails;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.AlarmInfo;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.Alarms;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.WearCommon;
++import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto;
++import nodomain.freeyourgadget.gadgetbridge.service.devices.xiaomi.XiaomiServiceTestBase;
++
++/**
++ * Tests use captured Smart Band 10 alarm messages and synthetic edge cases.
++ * Device replies are simulated. These tests do not establish hardware compatibility.
++ * Tests for other models preserve existing assumptions until device evidence is available.
++ */
++public class XiaomiScheduleServiceTest extends XiaomiServiceTestBase {
++    private XiaomiScheduleService service;
++
++    @Override
++    protected void useDevice(final DeviceType type) {
++        super.useDevice(type);
++        service = new XiaomiScheduleService(support);
++    }
++
++    private AlarmInfo watchAlarm(final int id, final int minute, final boolean enabled) {
++        return AlarmInfo.newBuilder().setId(id).setAlarmDetails(AlarmDetails.newBuilder()
++                .setTime(WearCommon.HourMinute.newBuilder().setHour(7).setMinute(minute))
++                .setRepeatMode(0).setEnabled(enabled).setSmart(2)).build();
++    }
++
++    private void receive(final AlarmInfo... alarms) {
++        service.handleAlarms(Alarms.newBuilder().setMaxAlarms(10).addAllAlarm(List.of(alarms)).build());
++    }
++
++    private ArrayList<Alarm> localAlarms() {
++        return new ArrayList<>(DBHelper.getAlarmsWithDefaults(device));
++    }
++
++    private void acknowledge(final int subtype) {
++        service.handleCommand(XiaomiProto.Command.newBuilder().setType(17).setSubtype(subtype).build());
++    }
++
++    private void complete(final int subtype, final AlarmInfo... alarms) {
++        sent.clear();
++        acknowledge(subtype);
++        onlyCommand(0);
++        receive(alarms);
++        sent.clear();
++    }
++
++    private XiaomiProto.Command onlyCommand(final int subtype) {
++        assertEquals(1, sent.size());
++        assertEquals(17, sent.get(0).getType());
++        assertEquals(subtype, sent.get(0).getSubtype());
++        return sent.get(0);
++    }
++
++    @Test
++    public void band10ImportsEditsTogglesAndDeletesAlarmZero() {
++        support.onFetchRecordedData(0);
++        assertTrue(sent.stream().anyMatch(cmd -> cmd.getType() == 17 && cmd.getSubtype() == 0));
++        assertTrue(sent.stream().anyMatch(cmd -> cmd.getType() == 8 && cmd.getSubtype() == 1));
++        sent.clear();
++        receive(watchAlarm(0, 13, true));
++        ArrayList<Alarm> alarms = localAlarms();
++        assertEquals(10, alarms.size());
++        assertEquals(13, alarms.get(0).getMinute());
++        assertFalse(alarms.get(0).getUnused());
++        assertTrue(alarms.subList(1, alarms.size()).stream().allMatch(Alarm::getUnused));
++        service.onSetAlarms(alarms);
++        assertTrue("Unchanged alarms must not create default entries", sent.isEmpty());
++
++        alarms.get(0).setMinute(17);
++        service.onSetAlarms(alarms);
++        assertEquals(0, onlyCommand(2).getSchedule().getEditAlarm().getId());
++
++        complete(2, watchAlarm(0, 17, true));
++        // Disabling was captured on Band 10. Enabling with 17:5 remains unverified on hardware.
++        for (final boolean enabled : new boolean[]{false, true}) {
++            alarms = localAlarms();
++            alarms.get(0).setEnabled(enabled);
++            service.onSetAlarms(alarms);
++            assertEquals(0, onlyCommand(5).getSchedule().getEditAlarm().getId());
++            assertEquals(enabled, sent.get(0).getSchedule().getEditAlarm().getAlarmDetails().getEnabled());
++            complete(5, watchAlarm(0, 17, enabled));
++        }
++        alarms = localAlarms();
++        alarms.get(0).setUnused(true);
++        alarms.get(0).setEnabled(false);
++        service.onSetAlarms(alarms);
++        assertEquals(List.of(0), onlyCommand(4).getSchedule().getDeleteAlarm().getIdList());
++
++        complete(4);
++        service.onSetAlarms(localAlarms());
++        assertTrue("Deleted alarms must not return on the next sync", sent.isEmpty());
++        assertTrue(localAlarms().stream().allMatch(Alarm::getUnused));
++    }
++
++    @Test
++    public void otherBandsRetainTheUnverifiedLegacyAlarmMapping() {
++        for (final DeviceType type : new DeviceType[]{DeviceType.MIBAND8, DeviceType.MIBAND9}) {
++            useDevice(type);
++            daoSession.getAlarmDao().deleteAll();
++            support.onFetchRecordedData(0);
++            assertFalse(sent.stream().anyMatch(cmd -> cmd.getType() == 17));
++            sent.clear();
++            receive(watchAlarm(1, 13, true));
++            assertTrue("Legacy readback must not create database slots", DBHelper.getAlarms(device).isEmpty());
++            localAlarms().forEach(DBHelper::store);
++            receive(watchAlarm(1, 13, true));
++            final ArrayList<Alarm> alarms = localAlarms();
++            assertEquals(type.name(), 13, alarms.get(0).getMinute());
++            alarms.get(0).setEnabled(false);
++            service.onSetAlarms(alarms);
++            assertEquals(type.name(), 1, onlyCommand(2).getSchedule().getEditAlarm().getId());
++            sent.clear();
++            acknowledge(2);
++            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++            assertTrue("Legacy edits must not add readback or recovery requests", sent.isEmpty());
++        }
++    }
++
++    @Test
++    public void creationBatchWaitsForRepliesAndRecoversFromMissingReplies() {
++        for (final boolean repliesArrive : new boolean[]{true, false}) {
++            useDevice(DeviceType.MIBAND10);
++            receive();
++            final ArrayList<Alarm> alarms = localAlarms();
++            for (int i = 0; i < 2; i++) {
++                alarms.get(i).setUnused(false);
++                alarms.get(i).setEnabled(true);
++                alarms.get(i).setHour(7);
++                alarms.get(i).setMinute(13 + i);
++            }
++            service.onSetAlarms(alarms);
++            service.onSetAlarms(alarms);
++            service.requestAlarms();
++            assertEquals(2, sent.size());
++            assertTrue(sent.stream().allMatch(cmd -> cmd.getSubtype() == 1));
++
++            sent.clear();
++            if (repliesArrive) {
++                acknowledge(1);
++                assertTrue(sent.isEmpty());
++                acknowledge(1);
++            } else {
++                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++            }
++            onlyCommand(0);
++            sent.clear();
++            receive(watchAlarm(0, 13, true), watchAlarm(1, 14, true));
++            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++            assertTrue("Readback must not create duplicate alarms or leave a timer active", sent.isEmpty());
++            alarms.get(0).setMinute(17);
++            service.onSetAlarms(alarms);
++            onlyCommand(2);
++            service.dispose();
++            sent.clear();
++            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
++            assertTrue("Disposal must cancel pending recovery", sent.isEmpty());
++        }
++    }
++
++    @Test
++    public void pendingSnapshotsRemainCompleteAndIndependentOfTheCaller() {
++        for (final boolean replyDuringCopy : new boolean[]{false, true}) {
++            useDevice(DeviceType.MIBAND10);
++            final Alarm alarm = new Alarm() {
++                @Override
++                public int getPosition() {
++                    // Simulate a device reply before the caller's snapshot is complete.
++                    if (replyDuringCopy) {
++                        receive(watchAlarm(0, 13, true));
++                    }
++                    return 0;
++                }
++            };
++            alarm.setHour(7);
++            alarm.setMinute(17);
++            alarm.setEnabled(true);
++            service.onSetAlarms(new ArrayList<>(List.of(alarm)));
++            alarm.setMinute(59);
++            if (!replyDuringCopy) {
++                assertTrue(sent.isEmpty());
++                receive(watchAlarm(0, 13, true));
++            }
++            assertEquals(17, onlyCommand(2).getSchedule().getEditAlarm().getAlarmDetails().getTime().getMinute());
++            service.dispose();
++        }
++    }
++
++    @Test
++    public void rejectedDeletionIsReconciledWithTheBand() {
++        receive(watchAlarm(0, 13, true));
++        final ArrayList<Alarm> alarms = localAlarms();
++        alarms.get(0).setUnused(true);
++        alarms.get(0).setEnabled(false);
++        service.onSetAlarms(alarms);
++        sent.clear();
++        service.handleCommand(XiaomiProto.Command.newBuilder().setType(17).setSubtype(4).setStatus(1).build());
++        onlyCommand(0);
++        receive(watchAlarm(0, 13, true));
++        assertFalse(localAlarms().get(0).getUnused());
++    }
++
++    @Test
++    public void readbackPersistsDefaultsAndClearsDeletedAlarmState() {
++        service.handleAlarms(Alarms.newBuilder().setMaxAlarms(10).addAlarm(
++                AlarmInfo.newBuilder().setId(0).setAlarmDetails(AlarmDetails.newBuilder()
++                        .setTime(WearCommon.HourMinute.newBuilder().setHour(6).setMinute(30))
++                        .setEnabled(false).setSmart(2).setRepeatMode(0))).build());
++        assertEquals(10, DBHelper.getAlarms(device).size());
++        assertFalse(localAlarms().get(0).getUnused());
++
++        final Alarm alarm = localAlarms().get(0);
++        alarm.setEnabled(true);
++        alarm.setUnused(true);
++        DBHelper.store(alarm);
++        receive();
++        assertTrue(localAlarms().stream().allMatch(a -> a.getUnused() && !a.getEnabled()));
++
++        // The unchanged external receiver enables an unused slot without clearing its flag.
++        final ArrayList<Alarm> alarms = localAlarms();
++        alarms.get(0).setEnabled(true);
++        service.onSetAlarms(alarms);
++        onlyCommand(1);
++        service.dispose();
++    }
++
++    @Test
++    public void partialUpdatesPreserveOtherQueuedSlots() {
++        receive(watchAlarm(0, 10, true), watchAlarm(1, 20, true), watchAlarm(2, 30, true));
++        final ArrayList<Alarm> alarms = localAlarms();
++        alarms.get(0).setMinute(11);
++        service.onSetAlarms(alarms);
++        alarms.get(1).setMinute(21);
++        service.onSetAlarms(alarms);
++        alarms.get(2).setMinute(31);
++        service.onSetAlarms(new ArrayList<>(List.of(alarms.get(2))));
++        onlyCommand(2);
++
++        sent.clear();
++        acknowledge(2);
++        onlyCommand(0);
++        sent.clear();
++        receive(watchAlarm(0, 11, true), watchAlarm(1, 20, true), watchAlarm(2, 30, true));
++        assertEquals(2, sent.size());
++        for (int i = 0; i < 2; i++) {
++            assertEquals(2, sent.get(i).getSubtype());
++            assertEquals(i + 1, sent.get(i).getSchedule().getEditAlarm().getId());
++            assertEquals(21 + i * 10, sent.get(i).getSchedule().getEditAlarm().getAlarmDetails().getTime().getMinute());
++        }
++        service.dispose();
++    }
++}

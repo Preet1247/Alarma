@@ -1,0 +1,1742 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 16:52:27 +0000
+Subject: [PATCH 3/6] Intent API: declarative alarm sync (SYNC_ALARMS)
+
+Add nodomain.freeyourgadget.gadgetbridge.command.SYNC_ALARMS: a third-party
+app sends the complete list of alarms it wants on a device, as JSON.
+Gadgetbridge stores the list and makes the device match it, now if possible
+and again every time the device support reports that it read the device's
+alarm list, so callers need not track the connection: changes made while
+the device is away are applied when it reconnects.
+
+Slots are matched by content, never by position, so re-sending a list is a
+no-op, identical device alarms stay untouched, changed alarms are edited in
+place, and duplicates left by an interrupted sync are removed. Status is
+reported to an optional reply package (pending, applied, in_sync, failed
+after 3 attempts or when device support reports a problem, rejected,
+stopped). in_sync is only reported as verified when the comparison follows
+a read of the device's alarm list.
+
+Gated by the existing per-device 'Allow 3rd party apps to set alarms'
+setting; turning it off also pauses re-applying. The 'stop' extra forgets
+the list without touching the device.
+
+Hardening: lists over 32 KiB or nested deeper than 3 levels are rejected
+before parsing. On Android 14 and later, replies only go to the package
+that sent the request (the sender must share its identity), and replies
+share Gadgetbridge's identity so the receiver can check where they come
+from. Replies never contain alarm titles.
+---
+ .../externalevents/AlarmMirror.java           | 621 ++++++++++++++++++
+ .../externalevents/AlarmMirrorPlanner.java    | 271 ++++++++
+ .../externalevents/DeviceAlarmReceiver.java   |  14 +-
+ .../AlarmMirrorPlannerTest.java               | 242 +++++++
+ .../externalevents/AlarmMirrorTest.java       | 497 ++++++++++++++
+ 5 files changed, 1644 insertions(+), 1 deletion(-)
+ create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
+ create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlanner.java
+ create mode 100644 app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlannerTest.java
+ create mode 100644 app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java
+
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
+new file mode 100644
+index 00000000..5c5b7eda
+--- /dev/null
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
+@@ -0,0 +1,621 @@
++/*  Copyright (C) 2026 Gadgetbridge contributors
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import android.app.BroadcastOptions;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++import android.os.Build;
++
++import androidx.annotation.NonNull;
++import androidx.annotation.Nullable;
++import androidx.annotation.VisibleForTesting;
++import androidx.localbroadcastmanager.content.LocalBroadcastManager;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import java.util.ArrayList;
++import java.util.Calendar;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.regex.Pattern;
++
++import nodomain.freeyourgadget.gadgetbridge.GBApplication;
++import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
++import nodomain.freeyourgadget.gadgetbridge.entities.Alarm;
++import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
++import nodomain.freeyourgadget.gadgetbridge.model.DeviceService;
++
++/**
++ * Declarative alarm synchronisation for third-party apps ("alarm mirror").
++ *
++ * <p>A third-party app sends {@link #COMMAND_SYNC_ALARMS} with the <em>complete</em> list of
++ * alarms it wants on a device. Gadgetbridge stores that list and makes the device match it,
++ * now if possible and again every time the device's alarm list is read (on every connection, and
++ * after every change, for devices that report it - see {@link #onAlarmsFetchStarted} and
++ * {@link #onAlarmsFetched}). The caller therefore does not need to track the Bluetooth
++ * connection: changes made while the device is away are applied when it reconnects, and
++ * changes made on the device itself are reverted to the requested state.
++ *
++ * <p>While a list is stored, it owns <em>all</em> alarm slots of the device. Sending
++ * {@link #EXTRA_STOP} forgets the list and hands the alarms back to manual management without
++ * touching the device. Like the other alarm intents, this requires the per-device
++ * "Allow 3rd party apps to set alarms" setting; turning that off also pauses the mirror.
++ *
++ * <p>Intent extras for {@link #COMMAND_SYNC_ALARMS}:
++ * <ul>
++ *     <li>{@code device} (String, required): the device MAC address</li>
++ *     <li>{@code alarms} (String, required unless stopping): JSON array of objects
++ *     {@code {"hour":7,"minute":30,"days":[2,3,4,5,6],"enabled":true,"title":"Work"}}, with
++ *     {@code days} using {@link Calendar#SUNDAY}..{@link Calendar#SATURDAY} like
++ *     {@link DeviceAlarmReceiver#EXTRA_DAYS} (empty or absent: once). Earlier entries win when
++ *     the device has fewer slots than requested.</li>
++ *     <li>{@code request_id} (String, optional): echoed in status replies</li>
++ *     <li>{@code reply_package} (String, optional): package that receives
++ *     {@link #ACTION_SYNC_ALARMS_STATUS} replies (sent only to that package)</li>
++ *     <li>{@code stop} (boolean, optional): forget the stored list</li>
++ * </ul>
++ */
++public final class AlarmMirror {
++    private static final Logger LOG = LoggerFactory.getLogger(AlarmMirror.class);
++
++    public static final String COMMAND_SYNC_ALARMS = "nodomain.freeyourgadget.gadgetbridge.command.SYNC_ALARMS";
++    public static final String ACTION_SYNC_ALARMS_STATUS = "nodomain.freeyourgadget.gadgetbridge.action.SYNC_ALARMS_STATUS";
++
++    public static final String EXTRA_ALARMS = "alarms";
++    public static final String EXTRA_REQUEST_ID = "request_id";
++    public static final String EXTRA_REPLY_PACKAGE = "reply_package";
++    public static final String EXTRA_STOP = "stop";
++
++    // status reply extras
++    public static final String EXTRA_DEVICE = "device";
++    public static final String EXTRA_STATUS = "status";
++    public static final String EXTRA_MESSAGE = "message";
++    public static final String EXTRA_SLOTS = "slots";
++    public static final String EXTRA_ASSIGNED = "assigned";
++    public static final String EXTRA_DROPPED = "dropped";
++    public static final String EXTRA_DEVICE_ALARMS = "device_alarms";
++    public static final String EXTRA_VERIFIED = "verified";
++
++    /** The request is not acceptable (not allowed, invalid); nothing was stored. */
++    public static final String STATUS_REJECTED = "rejected";
++    /** Stored; will be applied once the device is connected and its alarm list has been read. */
++    public static final String STATUS_PENDING = "pending";
++    /** Changes were sent to the device. A later reply confirms them once the device reports back. */
++    public static final String STATUS_APPLIED = "applied";
++    /** The device alarms match the requested list. {@link #EXTRA_VERIFIED} tells whether this was read back from the device. */
++    public static final String STATUS_IN_SYNC = "in_sync";
++    /** The device did not take the changes after {@link #MAX_ATTEMPTS} attempts on this connection. */
++    public static final String STATUS_FAILED = "failed";
++    /** The stored list was forgotten. */
++    public static final String STATUS_STOPPED = "stopped";
++
++    static final String PREF_ALLOWED = "third_party_apps_set_alarms";
++    static final String PREF_SPEC = "third_party_alarm_mirror";
++    static final String PREF_REQUEST_ID = "third_party_alarm_mirror_request_id";
++    static final String PREF_REPLY_PACKAGE = "third_party_alarm_mirror_reply_package";
++
++    static final int MAX_ALARMS = 64;
++    /** Upper bound for the JSON extra; 64 alarms with 64-character titles fit in well under 16 KiB. */
++    static final int MAX_JSON_LENGTH = 32 * 1024;
++    static final int MAX_TITLE_LENGTH = 64;
++    static final int MAX_ATTEMPTS = 3;
++    /** How long to hold back new changes after creating alarms, until the device confirms the new IDs. */
++    static final long CREATE_SETTLE_MILLIS = 30_000;
++
++    private static final Pattern PACKAGE_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$");
++
++    private enum FetchState {
++        /** The device support never reported fetching alarms: apply directly, no read-back. */
++        UNKNOWN,
++        /** The device support is reading the alarms from the device; the database may be stale. */
++        FETCHING,
++        /** The database reflects what the device reported. */
++        FETCHED,
++    }
++
++    private static final class DeviceState {
++        FetchState fetchState = FetchState.UNKNOWN;
++        long createsInFlightSince = 0;
++        int attempts = 0;
++        /** Set by device support when the device's alarms cannot be managed safely; cleared by the next clean read. */
++        @Nullable
++        String problem = null;
++    }
++
++    private static final AlarmMirror INSTANCE = new AlarmMirror();
++
++    private final Map<String, DeviceState> states = new HashMap<>();
++
++    @VisibleForTesting
++    AlarmMirror() {
++    }
++
++    public static AlarmMirror get() {
++        return INSTANCE;
++    }
++
++    /**
++     * Handle {@link #COMMAND_SYNC_ALARMS}. The device and its address have been validated by the caller.
++     *
++     * @param senderKnowable whether the platform can tell who sent the broadcast (Android 14+)
++     * @param senderPackage  the sender, if it shared its identity with the broadcast
++     */
++    public synchronized void handleSyncRequest(@NonNull final Context context,
++                                               @NonNull final Intent intent,
++                                               @NonNull final GBDevice device,
++                                               final boolean senderKnowable,
++                                               @Nullable final String senderPackage) {
++        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
++        final String requestId = intent.getStringExtra(EXTRA_REQUEST_ID);
++        final String replyPackage = replyPackageFor(intent.getStringExtra(EXTRA_REPLY_PACKAGE), senderKnowable, senderPackage);
++
++        if (!prefs.getBoolean(PREF_ALLOWED, false)) {
++            LOG.warn("Setting alarms from 3rd party apps not allowed for {}", device.getAddress());
++            reply(context, device, replyPackage, requestId, STATUS_REJECTED,
++                    "Allow 3rd party apps to set alarms is disabled for this device", null, null);
++            return;
++        }
++
++        if (intent.getBooleanExtra(EXTRA_STOP, false)) {
++            prefs.edit().remove(PREF_SPEC).remove(PREF_REQUEST_ID).remove(PREF_REPLY_PACKAGE).apply();
++            stateFor(device).attempts = 0;
++            LOG.info("Alarm mirror stopped for {}", device.getAddress());
++            reply(context, device, replyPackage, requestId, STATUS_STOPPED, "Alarm list forgotten", null, null);
++            return;
++        }
++
++        final List<AlarmMirrorPlanner.Spec> specs;
++        final String normalized;
++        try {
++            specs = parseSpecs(intent.getStringExtra(EXTRA_ALARMS));
++            normalized = specsToJson(specs).toString();
++        } catch (final IllegalArgumentException | JSONException e) {
++            LOG.warn("Rejecting alarm list: {}", e.getMessage());
++            reply(context, device, replyPackage, requestId, STATUS_REJECTED, "Invalid alarm list: " + e.getMessage(), null, null);
++            return;
++        }
++
++        prefs.edit()
++                .putString(PREF_SPEC, normalized)
++                .putString(PREF_REQUEST_ID, requestId)
++                .putString(PREF_REPLY_PACKAGE, replyPackage)
++                .apply();
++        stateFor(device).attempts = 0;
++        LOG.info("Stored alarm list with {} alarms for {} (request {})", specs.size(), device.getAddress(), requestId);
++
++        tryApply(context, device, prefs, specs, false);
++    }
++
++    /**
++     * Where status replies may go. The requested package must be valid, and where Android can
++     * identify the sender (14+), it must be the sender itself, so that no other app can have
++     * replies, which describe the device's alarms, redirected to it.
++     */
++    @Nullable
++    @VisibleForTesting
++    static String replyPackageFor(@Nullable final String requested, final boolean senderKnowable,
++                                  @Nullable final String senderPackage) {
++        if (requested == null) {
++            return null;
++        }
++        if (!PACKAGE_PATTERN.matcher(requested).matches()) {
++            LOG.warn("Ignoring invalid reply package '{}'", requested);
++            return null;
++        }
++        if (senderKnowable && !requested.equals(senderPackage)) {
++            LOG.warn("Not replying to {}: the request was sent by {}", requested,
++                    senderPackage == null ? "an app that did not share its identity" : senderPackage);
++            return null;
++        }
++        return requested;
++    }
++
++    /**
++     * Called by device support when the alarms it read cannot be managed safely (for example IDs
++     * outside the device's slots). The stored list is not applied until a later read is clean.
++     */
++    public synchronized void onDeviceProblem(@NonNull final Context context, @NonNull final GBDevice device,
++                                             @NonNull final String problem) {
++        final DeviceState state = stateFor(device);
++        state.fetchState = FetchState.FETCHED;
++        state.createsInFlightSince = 0;
++        state.problem = problem;
++        LOG.warn("Alarm mirror paused for {}: {}", device.getAddress(), problem);
++        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
++        if (prefs != null && prefs.getString(PREF_SPEC, null) != null) {
++            reply(context, device, prefs.getString(PREF_REPLY_PACKAGE, null), prefs.getString(PREF_REQUEST_ID, null),
++                    STATUS_FAILED, problem, null, null);
++        }
++    }
++
++    /** Called by device support when it starts reading the alarm list from the device. */
++    public synchronized void onAlarmsFetchStarted(@NonNull final GBDevice device) {
++        final DeviceState state = stateFor(device);
++        state.fetchState = FetchState.FETCHING;
++        state.attempts = 0;
++    }
++
++    /**
++     * Called by device support after the alarms reported by the device have been written to the
++     * database. Re-applies the stored list if the device does not match it.
++     */
++    public synchronized void onAlarmsFetched(@NonNull final Context context, @NonNull final GBDevice device) {
++        final DeviceState state = stateFor(device);
++        state.fetchState = FetchState.FETCHED;
++        state.createsInFlightSince = 0;
++        state.problem = null;
++
++        final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
++        if (prefs == null || prefs.getString(PREF_SPEC, null) == null || !prefs.getBoolean(PREF_ALLOWED, false)) {
++            return;
++        }
++
++        final List<AlarmMirrorPlanner.Spec> specs;
++        try {
++            specs = parseSpecs(prefs.getString(PREF_SPEC, null));
++        } catch (final IllegalArgumentException | JSONException e) {
++            LOG.error("Stored alarm list is invalid, forgetting it", e);
++            prefs.edit().remove(PREF_SPEC).apply();
++            return;
++        }
++
++        tryApply(context, device, prefs, specs, true);
++    }
++
++    @VisibleForTesting
++    synchronized void reset() {
++        states.clear();
++    }
++
++    private void tryApply(@NonNull final Context context,
++                          @NonNull final GBDevice device,
++                          @NonNull final SharedPreferences prefs,
++                          @NonNull final List<AlarmMirrorPlanner.Spec> specs,
++                          final boolean afterFetch) {
++        final String requestId = prefs.getString(PREF_REQUEST_ID, null);
++        final String replyPackage = prefs.getString(PREF_REPLY_PACKAGE, null);
++        final DeviceState state = stateFor(device);
++
++        if (!device.isInitialized()) {
++            reply(context, device, replyPackage, requestId, STATUS_PENDING,
++                    "Device not connected; will apply when it connects", null, null);
++            return;
++        }
++        if (state.fetchState == FetchState.FETCHING) {
++            reply(context, device, replyPackage, requestId, STATUS_PENDING,
++                    "Waiting for the device to report its alarms", null, null);
++            return;
++        }
++        if (state.problem != null) {
++            reply(context, device, replyPackage, requestId, STATUS_FAILED, state.problem, null, null);
++            return;
++        }
++        if (state.createsInFlightSince != 0
++                && System.currentTimeMillis() - state.createsInFlightSince < CREATE_SETTLE_MILLIS) {
++            reply(context, device, replyPackage, requestId, STATUS_PENDING,
++                    "Waiting for the device to confirm new alarms", null, null);
++            return;
++        }
++
++        final List<Alarm> alarms = DBHelper.getAlarmsWithDefaults(device);
++        if (alarms.isEmpty()) {
++            reply(context, device, replyPackage, requestId, STATUS_PENDING,
++                    "The device has not reported any alarm slots yet", null, null);
++            return;
++        }
++
++        final AlarmMirrorPlanner.Plan plan = AlarmMirrorPlanner.plan(specs, toSlots(alarms));
++        // Verified only when compared right after reading the device's alarms: the device can
++        // change its alarms on its own (a one-time alarm switches itself off after ringing).
++        final boolean verified = afterFetch && state.fetchState == FetchState.FETCHED;
++
++        if (!plan.hasDeviceChanges()) {
++            storeChanges(alarms, plan);
++            if (!plan.changes.isEmpty()) {
++                LocalBroadcastManager.getInstance(context).sendBroadcast(new Intent(DeviceService.ACTION_SAVE_ALARMS));
++            }
++            state.attempts = 0;
++            final String message;
++            if (verified) {
++                message = "Device alarms match";
++            } else if (state.fetchState == FetchState.FETCHED) {
++                message = "Device alarms match the alarms last read from the device";
++            } else {
++                message = "Device alarms match (not read back from device)";
++            }
++            reply(context, device, replyPackage, requestId, STATUS_IN_SYNC, message, plan, alarms, verified);
++            return;
++        }
++
++        if (afterFetch && ++state.attempts > MAX_ATTEMPTS) {
++            LOG.warn("Device {} still differs from the requested alarms after {} attempts", device.getAddress(), MAX_ATTEMPTS);
++            reply(context, device, replyPackage, requestId, STATUS_FAILED,
++                    "The device did not accept the alarm changes after " + MAX_ATTEMPTS + " attempts",
++                    plan, alarms);
++            return;
++        }
++
++        LOG.info("Applying alarm list to {}: {}", device.getAddress(), plan.changes);
++        storeChanges(alarms, plan);
++        if (plan.hasCreates() && state.fetchState != FetchState.UNKNOWN) {
++            // Only devices that read their alarms back report the IDs of created alarms; until
++            // then their alarm cache is incomplete, and resending could create duplicates.
++            state.createsInFlightSince = System.currentTimeMillis();
++        }
++        LocalBroadcastManager.getInstance(context).sendBroadcast(new Intent(DeviceService.ACTION_SAVE_ALARMS));
++        GBApplication.deviceService(device).onSetAlarms(new ArrayList<>(alarms));
++
++        reply(context, device, replyPackage, requestId, STATUS_APPLIED,
++                String.format("Sent to device: %d created, %d updated, %d deleted",
++                        plan.count(AlarmMirrorPlanner.Op.CREATE),
++                        plan.count(AlarmMirrorPlanner.Op.EDIT),
++                        plan.count(AlarmMirrorPlanner.Op.DELETE)),
++                plan, alarms);
++    }
++
++    private static void storeChanges(@NonNull final List<Alarm> alarms, @NonNull final AlarmMirrorPlanner.Plan plan) {
++        for (final AlarmMirrorPlanner.Change change : plan.changes) {
++            for (final Alarm alarm : alarms) {
++                if (alarm.getPosition() != change.position) {
++                    continue;
++                }
++                if (change.op == AlarmMirrorPlanner.Op.DELETE) {
++                    alarm.setUnused(true);
++                    alarm.setEnabled(false);
++                    alarm.setTitle("");
++                } else {
++                    final AlarmMirrorPlanner.Spec spec = change.spec;
++                    alarm.setUnused(false);
++                    alarm.setEnabled(spec.enabled);
++                    alarm.setSmartWakeup(false);
++                    alarm.setHour(spec.hour);
++                    alarm.setMinute(spec.minute);
++                    alarm.setRepetition(spec.repetition);
++                    alarm.setTitle(spec.title == null ? "" : spec.title);
++                }
++                DBHelper.store(alarm);
++                break;
++            }
++        }
++    }
++
++    @NonNull
++    private static List<AlarmMirrorPlanner.Slot> toSlots(@NonNull final List<Alarm> alarms) {
++        final List<AlarmMirrorPlanner.Slot> slots = new ArrayList<>(alarms.size());
++        for (final Alarm alarm : alarms) {
++            slots.add(new AlarmMirrorPlanner.Slot(
++                    alarm.getPosition(),
++                    alarm.getUnused(),
++                    alarm.getEnabled(),
++                    alarm.getSmartWakeup(),
++                    alarm.getHour(),
++                    alarm.getMinute(),
++                    alarm.getRepetition(),
++                    alarm.getTitle()
++            ));
++        }
++        return slots;
++    }
++
++    @NonNull
++    @VisibleForTesting
++    static List<AlarmMirrorPlanner.Spec> parseSpecs(@Nullable final String json) throws JSONException {
++        if (json == null) {
++            throw new IllegalArgumentException("missing '" + EXTRA_ALARMS + "'");
++        }
++        if (json.length() > MAX_JSON_LENGTH) {
++            throw new IllegalArgumentException("alarm list longer than " + MAX_JSON_LENGTH + " characters");
++        }
++        if (nestingDepth(json) > 3) {
++            // [ { "days": [ ] } ] is all that is expected; refuse anything deeper before parsing
++            throw new IllegalArgumentException("alarm list nested too deeply");
++        }
++        final JSONArray array = new JSONArray(json);
++        if (array.length() > MAX_ALARMS) {
++            throw new IllegalArgumentException("more than " + MAX_ALARMS + " alarms");
++        }
++        final List<AlarmMirrorPlanner.Spec> specs = new ArrayList<>(array.length());
++        for (int i = 0; i < array.length(); i++) {
++            final JSONObject obj = array.getJSONObject(i);
++            final int hour = obj.getInt("hour");
++            final int minute = obj.getInt("minute");
++            if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
++                throw new IllegalArgumentException("invalid time at index " + i);
++            }
++            int repetition = nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_ONCE;
++            final JSONArray days = obj.optJSONArray("days");
++            if (days != null) {
++                for (int d = 0; d < days.length(); d++) {
++                    final int mask = dayToMask(days.getInt(d));
++                    if (mask == 0) {
++                        throw new IllegalArgumentException("invalid day at index " + i);
++                    }
++                    repetition |= mask;
++                }
++            }
++            final boolean enabled = obj.optBoolean("enabled", true);
++            String title = obj.optString("title", "");
++            if (title.length() > MAX_TITLE_LENGTH) {
++                title = title.substring(0, MAX_TITLE_LENGTH);
++            }
++            specs.add(new AlarmMirrorPlanner.Spec(hour, minute, repetition, enabled, title));
++        }
++        return specs;
++    }
++
++    /** Maximum nesting of arrays and objects outside of strings. */
++    @VisibleForTesting
++    static int nestingDepth(@NonNull final String json) {
++        int depth = 0;
++        int max = 0;
++        boolean inString = false;
++        char quote = 0;
++        for (int i = 0; i < json.length(); i++) {
++            final char c = json.charAt(i);
++            if (inString) {
++                if (c == '\\') {
++                    i++;
++                } else if (c == quote) {
++                    inString = false;
++                }
++            } else if (c == '"' || c == '\'') {
++                inString = true;
++                quote = c;
++            } else if (c == '[' || c == '{') {
++                max = Math.max(max, ++depth);
++            } else if (c == ']' || c == '}') {
++                depth--;
++            }
++        }
++        return max;
++    }
++
++    @NonNull
++    private static JSONArray specsToJson(@NonNull final List<AlarmMirrorPlanner.Spec> specs) throws JSONException {
++        final JSONArray array = new JSONArray();
++        for (final AlarmMirrorPlanner.Spec spec : specs) {
++            array.put(new JSONObject()
++                    .put("hour", spec.hour)
++                    .put("minute", spec.minute)
++                    .put("days", maskToDays(spec.repetition))
++                    .put("enabled", spec.enabled)
++                    .put("title", spec.title == null ? "" : spec.title));
++        }
++        return array;
++    }
++
++    private static final int[][] DAY_MASKS = {
++            {Calendar.MONDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_MON},
++            {Calendar.TUESDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_TUE},
++            {Calendar.WEDNESDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_WED},
++            {Calendar.THURSDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_THU},
++            {Calendar.FRIDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_FRI},
++            {Calendar.SATURDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_SAT},
++            {Calendar.SUNDAY, nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_SUN},
++    };
++
++    private static int dayToMask(final int calendarDay) {
++        for (final int[] pair : DAY_MASKS) {
++            if (pair[0] == calendarDay) {
++                return pair[1];
++            }
++        }
++        return 0;
++    }
++
++    @NonNull
++    private static JSONArray maskToDays(final int repetition) {
++        final JSONArray days = new JSONArray();
++        for (final int[] pair : DAY_MASKS) {
++            if ((repetition & pair[1]) != 0) {
++                days.put(pair[0]);
++            }
++        }
++        return days;
++    }
++
++    @NonNull
++    private DeviceState stateFor(@NonNull final GBDevice device) {
++        DeviceState state = states.get(device.getAddress());
++        if (state == null) {
++            state = new DeviceState();
++            states.put(device.getAddress(), state);
++        }
++        return state;
++    }
++
++    private static void reply(@NonNull final Context context,
++                              @NonNull final GBDevice device,
++                              @Nullable final String replyPackage,
++                              @Nullable final String requestId,
++                              @NonNull final String status,
++                              @NonNull final String message,
++                              @Nullable final AlarmMirrorPlanner.Plan plan,
++                              @Nullable final List<Alarm> alarms) {
++        reply(context, device, replyPackage, requestId, status, message, plan, alarms, false);
++    }
++
++    private static void reply(@NonNull final Context context,
++                              @NonNull final GBDevice device,
++                              @Nullable final String replyPackage,
++                              @Nullable final String requestId,
++                              @NonNull final String status,
++                              @NonNull final String message,
++                              @Nullable final AlarmMirrorPlanner.Plan plan,
++                              @Nullable final List<Alarm> alarms,
++                              final boolean verified) {
++        LOG.debug("Alarm mirror status for {}: {} - {}", device.getAddress(), status, message);
++        if (replyPackage == null) {
++            return;
++        }
++        final Intent intent = new Intent(ACTION_SYNC_ALARMS_STATUS)
++                .setPackage(replyPackage)
++                .putExtra(EXTRA_DEVICE, device.getAddress())
++                .putExtra(EXTRA_REQUEST_ID, requestId)
++                .putExtra(EXTRA_STATUS, status)
++                .putExtra(EXTRA_MESSAGE, message)
++                .putExtra(EXTRA_VERIFIED, verified)
++                .putExtra(EXTRA_SLOTS, device.getDeviceCoordinator().getAlarmSlotCount(device));
++        if (plan != null) {
++            final ArrayList<Integer> assigned = new ArrayList<>(plan.assignedPositions.length);
++            for (final int position : plan.assignedPositions) {
++                assigned.add(position);
++            }
++            intent.putIntegerArrayListExtra(EXTRA_ASSIGNED, assigned);
++            intent.putExtra(EXTRA_DROPPED, plan.dropped);
++        }
++        if (alarms != null) {
++            intent.putExtra(EXTRA_DEVICE_ALARMS, deviceAlarmsJson(alarms));
++        }
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            // let the receiver check that the reply comes from Gadgetbridge
++            final BroadcastOptions options = BroadcastOptions.makeBasic();
++            options.setShareIdentityEnabled(true);
++            context.sendBroadcast(intent, null, options.toBundle());
++        } else {
++            context.sendBroadcast(intent);
++        }
++    }
++
++    @NonNull
++    private static String deviceAlarmsJson(@NonNull final List<Alarm> alarms) {
++        final JSONArray array = new JSONArray();
++        try {
++            for (final Alarm alarm : alarms) {
++                if (alarm.getUnused()) {
++                    continue;
++                }
++                array.put(new JSONObject()
++                        .put("position", alarm.getPosition())
++                        .put("hour", alarm.getHour())
++                        .put("minute", alarm.getMinute())
++                        .put("days", maskToDays(alarm.getRepetition()))
++                        .put("enabled", alarm.getEnabled()));
++            }
++        } catch (final JSONException e) {
++            LOG.error("Failed to serialize device alarms", e);
++        }
++        return array.toString();
++    }
++}
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlanner.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlanner.java
+new file mode 100644
+index 00000000..ab74d122
+--- /dev/null
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlanner.java
+@@ -0,0 +1,271 @@
++/*  Copyright (C) 2026 Gadgetbridge contributors
++
++    This file is part of Gadgetbridge.
++
++    Gadgetbridge is free software: you can redistribute it and/or modify
++    it under the terms of the GNU Affero General Public License as published
++    by the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    Gadgetbridge is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU Affero General Public License for more details.
++
++    You should have received a copy of the GNU Affero General Public License
++    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import androidx.annotation.NonNull;
++import androidx.annotation.Nullable;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Objects;
++
++/**
++ * Pure planning logic for {@link AlarmMirror}: given the complete list of alarms a third-party
++ * app wants on the device, and the device's current alarm slots (as mirrored in the database),
++ * compute the minimal set of slot changes.
++ *
++ * <p>Matching is by content (time, repetition, enabled state), never by slot position, because
++ * some devices (e.g. Xiaomi protobuf) assign their own IDs when an alarm is created. A slot that
++ * already holds an identical alarm is left untouched, so re-sending the same desired state is a
++ * no-op, and duplicates created by an interrupted sync are removed on the next pass.
++ *
++ * <p>Order of preference for each desired alarm: an identical used slot (keep), a used slot with
++ * the same time (edit), any other used slot (edit), a free slot (create). Used slots left over
++ * are deleted. Editing in place is preferred over delete + create because it keeps device IDs
++ * stable and avoids waiting for a create acknowledgement.
++ *
++ * <p>This class has no Android dependencies so that it can be unit tested in isolation.
++ */
++public final class AlarmMirrorPlanner {
++    private AlarmMirrorPlanner() {
++    }
++
++    /** One alarm the third-party app wants on the device. Repetition uses the {@code Alarm.ALARM_*} mask. */
++    public static final class Spec {
++        public final int hour;
++        public final int minute;
++        public final int repetition;
++        public final boolean enabled;
++        @Nullable
++        public final String title;
++
++        public Spec(final int hour, final int minute, final int repetition, final boolean enabled, @Nullable final String title) {
++            this.hour = hour;
++            this.minute = minute;
++            this.repetition = repetition;
++            this.enabled = enabled;
++            this.title = title;
++        }
++    }
++
++    /** Current state of one device alarm slot. */
++    public static final class Slot {
++        public final int position;
++        public final boolean unused;
++        public final boolean enabled;
++        public final boolean smartWakeup;
++        public final int hour;
++        public final int minute;
++        public final int repetition;
++        @Nullable
++        public final String title;
++
++        public Slot(final int position, final boolean unused, final boolean enabled, final boolean smartWakeup,
++                    final int hour, final int minute, final int repetition, @Nullable final String title) {
++            this.position = position;
++            this.unused = unused;
++            this.enabled = enabled;
++            this.smartWakeup = smartWakeup;
++            this.hour = hour;
++            this.minute = minute;
++            this.repetition = repetition;
++            this.title = title;
++        }
++    }
++
++    public enum Op {
++        /** Only the title differs; the title is not sent to all devices, but is kept in the database. */
++        RETITLE,
++        /** Overwrite an alarm that already exists on the device. */
++        EDIT,
++        /** Put an alarm into a slot that is currently unused on the device. */
++        CREATE,
++        /** Remove the alarm from the device (mark the slot unused). */
++        DELETE,
++    }
++
++    public static final class Change {
++        public final int position;
++        @NonNull
++        public final Op op;
++        /** The alarm to write; {@code null} for {@link Op#DELETE}. */
++        @Nullable
++        public final Spec spec;
++
++        Change(final int position, @NonNull final Op op, @Nullable final Spec spec) {
++            this.position = position;
++            this.op = op;
++            this.spec = spec;
++        }
++
++        @NonNull
++        @Override
++        public String toString() {
++            return op + "@" + position;
++        }
++    }
++
++    public static final class Plan {
++        /** Slot changes, ordered by position. Empty when the device already matches. */
++        @NonNull
++        public final List<Change> changes;
++        /** For each accepted desired alarm (in request order), the slot position it occupies. */
++        @NonNull
++        public final int[] assignedPositions;
++        /** Number of desired alarms that did not fit into the device's slots (the last ones in the request). */
++        public final int dropped;
++
++        Plan(@NonNull final List<Change> changes, @NonNull final int[] assignedPositions, final int dropped) {
++            this.changes = changes;
++            this.assignedPositions = assignedPositions;
++            this.dropped = dropped;
++        }
++
++        /** Whether anything needs to be sent to the device (title-only changes do not count). */
++        public boolean hasDeviceChanges() {
++            for (final Change change : changes) {
++                if (change.op != Op.RETITLE) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        public boolean hasCreates() {
++            for (final Change change : changes) {
++                if (change.op == Op.CREATE) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        public int count(@NonNull final Op op) {
++            int count = 0;
++            for (final Change change : changes) {
++                if (change.op == op) {
++                    count++;
++                }
++            }
++            return count;
++        }
++    }
++
++    @NonNull
++    public static Plan plan(@NonNull final List<Spec> desired, @NonNull final List<Slot> slots) {
++        final List<Slot> used = new ArrayList<>();
++        final List<Slot> free = new ArrayList<>();
++        for (final Slot slot : slots) {
++            (slot.unused ? free : used).add(slot);
++        }
++        final Comparator<Slot> byPosition = Comparator.comparingInt(s -> s.position);
++        Collections.sort(used, byPosition);
++        Collections.sort(free, byPosition);
++
++        final int accepted = Math.min(desired.size(), slots.size());
++        final int dropped = desired.size() - accepted;
++
++        final Slot[] assigned = new Slot[accepted];
++        final boolean[] usedTaken = new boolean[used.size()];
++
++        // Pass 1: identical alarms stay where they are.
++        for (int i = 0; i < accepted; i++) {
++            final Spec spec = desired.get(i);
++            for (int u = 0; u < used.size(); u++) {
++                if (!usedTaken[u] && sameOnDevice(spec, used.get(u))) {
++                    usedTaken[u] = true;
++                    assigned[i] = used.get(u);
++                    break;
++                }
++            }
++        }
++
++        // Pass 2: an alarm whose time is unchanged (only repetition / enabled changed) keeps its slot.
++        for (int i = 0; i < accepted; i++) {
++            if (assigned[i] != null) {
++                continue;
++            }
++            final Spec spec = desired.get(i);
++            for (int u = 0; u < used.size(); u++) {
++                final Slot slot = used.get(u);
++                if (!usedTaken[u] && slot.hour == spec.hour && slot.minute == spec.minute) {
++                    usedTaken[u] = true;
++                    assigned[i] = slot;
++                    break;
++                }
++            }
++        }
++
++        // Pass 3: reuse any remaining used slot (edit in place), then free slots (create).
++        int nextFree = 0;
++        for (int i = 0; i < accepted; i++) {
++            if (assigned[i] != null) {
++                continue;
++            }
++            for (int u = 0; u < used.size(); u++) {
++                if (!usedTaken[u]) {
++                    usedTaken[u] = true;
++                    assigned[i] = used.get(u);
++                    break;
++                }
++            }
++            if (assigned[i] == null) {
++                // accepted <= slots.size(), so a free slot is always available here
++                assigned[i] = free.get(nextFree++);
++            }
++        }
++
++        final List<Change> changes = new ArrayList<>();
++        final int[] positions = new int[accepted];
++        for (int i = 0; i < accepted; i++) {
++            final Spec spec = desired.get(i);
++            final Slot slot = assigned[i];
++            positions[i] = slot.position;
++            if (slot.unused) {
++                changes.add(new Change(slot.position, Op.CREATE, spec));
++            } else if (!sameOnDevice(spec, slot)) {
++                changes.add(new Change(slot.position, Op.EDIT, spec));
++            } else if (!sameTitle(spec.title, slot.title)) {
++                changes.add(new Change(slot.position, Op.RETITLE, spec));
++            }
++        }
++        for (int u = 0; u < used.size(); u++) {
++            if (!usedTaken[u]) {
++                changes.add(new Change(used.get(u).position, Op.DELETE, null));
++            }
++        }
++        Collections.sort(changes, Comparator.comparingInt(c -> c.position));
++
++        return new Plan(changes, positions, dropped);
++    }
++
++    /** Whether the device-visible properties match. Mirrored alarms are never smart-wakeup alarms. */
++    static boolean sameOnDevice(@NonNull final Spec spec, @NonNull final Slot slot) {
++        return !slot.unused
++                && !slot.smartWakeup
++                && slot.enabled == spec.enabled
++                && slot.hour == spec.hour
++                && slot.minute == spec.minute
++                && slot.repetition == spec.repetition;
++    }
++
++    static boolean sameTitle(@Nullable final String a, @Nullable final String b) {
++        return Objects.equals(a == null ? "" : a, b == null ? "" : b);
++    }
++}
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
+index 9feb2712..49ee5c0d 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
+@@ -21,6 +21,7 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.SharedPreferences;
++import android.os.Build;
+ 
+ import androidx.localbroadcastmanager.content.LocalBroadcastManager;
+ 
+@@ -59,7 +60,8 @@ public class DeviceAlarmReceiver extends BroadcastReceiver {
+     public void onReceive(final Context context, final Intent intent) {
+         final String action = intent.getAction();
+ 
+-        if (!COMMAND_SET_ALARM.equals(action) && !COMMAND_DISMISS_ALARM.equals(action)) {
++        if (!COMMAND_SET_ALARM.equals(action) && !COMMAND_DISMISS_ALARM.equals(action)
++                && !AlarmMirror.COMMAND_SYNC_ALARMS.equals(action)) {
+             LOG.warn("Unexpected action {}", intent.getAction());
+         }
+         LOG.debug("Got third party alarm action: {}", action);
+@@ -85,6 +87,15 @@ public class DeviceAlarmReceiver extends BroadcastReceiver {
+             return;
+         }
+ 
++        if (AlarmMirror.COMMAND_SYNC_ALARMS.equals(action)) {
++            // checks the per-device permission itself, so that it can report a rejection to the caller
++            // Android 14+ tells who sent the broadcast, if the sender chose to share its identity
++            final boolean senderKnowable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
++            AlarmMirror.get().handleSyncRequest(context, intent, targetDevice, senderKnowable,
++                    senderKnowable ? getSentFromPackage() : null);
++            return;
++        }
++
+         final SharedPreferences prefs = GBApplication.getDeviceSpecificSharedPrefs(targetDevice.getAddress());
+ 
+         if (!prefs.getBoolean("third_party_apps_set_alarms", false)) {
+@@ -235,6 +246,7 @@ public class DeviceAlarmReceiver extends BroadcastReceiver {
+         final IntentFilter intentFilter = new IntentFilter();
+         intentFilter.addAction(COMMAND_SET_ALARM);
+         intentFilter.addAction(COMMAND_DISMISS_ALARM);
++        intentFilter.addAction(AlarmMirror.COMMAND_SYNC_ALARMS);
+         return intentFilter;
+     }
+ }
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlannerTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlannerTest.java
+new file mode 100644
+index 00000000..f0ce6abb
+--- /dev/null
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlannerTest.java
+@@ -0,0 +1,242 @@
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import static org.junit.Assert.assertArrayEquals;
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++
++import org.junit.Test;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirrorPlanner.Change;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirrorPlanner.Op;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirrorPlanner.Plan;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirrorPlanner.Slot;
++import nodomain.freeyourgadget.gadgetbridge.externalevents.AlarmMirrorPlanner.Spec;
++import nodomain.freeyourgadget.gadgetbridge.model.Alarm;
++
++public class AlarmMirrorPlannerTest {
++    private static final int WEEKDAYS = Alarm.ALARM_MON | Alarm.ALARM_TUE | Alarm.ALARM_WED | Alarm.ALARM_THU | Alarm.ALARM_FRI;
++
++    private static Spec spec(final int hour, final int minute, final int repetition, final boolean enabled, final String title) {
++        return new Spec(hour, minute, repetition, enabled, title);
++    }
++
++    private static Slot used(final int position, final int hour, final int minute, final int repetition, final boolean enabled, final String title) {
++        return new Slot(position, false, enabled, false, hour, minute, repetition, title);
++    }
++
++    private static Slot free(final int position) {
++        return new Slot(position, true, false, false, 6, 30, 0, null);
++    }
++
++    private static List<Slot> slots(final Slot... slots) {
++        return new ArrayList<>(Arrays.asList(slots));
++    }
++
++    @Test
++    public void identicalStateIsANoOp() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(7, 0, WEEKDAYS, true, "Work"), spec(9, 30, 0, false, "Nap")),
++                slots(used(0, 7, 0, WEEKDAYS, true, "Work"), used(1, 9, 30, 0, false, "Nap"), free(2)));
++
++        assertTrue(plan.changes.isEmpty());
++        assertFalse(plan.hasDeviceChanges());
++        assertArrayEquals(new int[]{0, 1}, plan.assignedPositions);
++        assertEquals(0, plan.dropped);
++    }
++
++    @Test
++    public void matchesByContentNotByOrder() {
++        // The device assigned positions in a different order than the request: nothing must move.
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(7, 0, WEEKDAYS, true, "Work"), spec(9, 30, 0, true, "Nap")),
++                slots(free(0), used(1, 9, 30, 0, true, "Nap"), used(4, 7, 0, WEEKDAYS, true, "Work")));
++
++        assertTrue(plan.changes.isEmpty());
++        assertArrayEquals(new int[]{4, 1}, plan.assignedPositions);
++    }
++
++    @Test
++    public void createsNewAlarmInLowestFreeSlot() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(7, 0, WEEKDAYS, true, "Work"), spec(8, 15, 0, true, "Gym")),
++                slots(used(0, 7, 0, WEEKDAYS, true, "Work"), free(2), free(1)));
++
++        assertEquals(1, plan.changes.size());
++        final Change change = plan.changes.get(0);
++        assertEquals(Op.CREATE, change.op);
++        assertEquals(1, change.position);
++        assertEquals(8, change.spec.hour);
++        assertTrue(plan.hasCreates());
++        assertArrayEquals(new int[]{0, 1}, plan.assignedPositions);
++    }
++
++    @Test
++    public void disablingEditsTheSameSlot() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(7, 0, WEEKDAYS, true, "Work"), spec(9, 30, 0, false, "Nap")),
++                slots(used(0, 9, 30, 0, true, "Nap"), used(1, 7, 0, WEEKDAYS, true, "Work")));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.EDIT, plan.changes.get(0).op);
++        assertEquals(0, plan.changes.get(0).position);
++        assertFalse(plan.changes.get(0).spec.enabled);
++        assertFalse(plan.hasCreates());
++    }
++
++    @Test
++    public void changedTimeIsEditedInPlaceInsteadOfDeleteAndCreate() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(6, 45, WEEKDAYS, true, "Work")),
++                slots(used(3, 7, 0, WEEKDAYS, true, "Work"), free(0), free(1)));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.EDIT, plan.changes.get(0).op);
++        assertEquals(3, plan.changes.get(0).position);
++        assertEquals(6, plan.changes.get(0).spec.hour);
++        assertEquals(45, plan.changes.get(0).spec.minute);
++    }
++
++    @Test
++    public void repetitionChangeEditsTheSameTimeSlot() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(8, 0, 0, true, "A"), spec(7, 0, Alarm.ALARM_DAILY, true, "B")),
++                slots(used(0, 8, 0, 0, true, "A"), used(1, 7, 0, WEEKDAYS, true, "B")));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.EDIT, plan.changes.get(0).op);
++        assertEquals(1, plan.changes.get(0).position);
++        assertEquals(Alarm.ALARM_DAILY, plan.changes.get(0).spec.repetition);
++    }
++
++    @Test
++    public void leftoverDeviceAlarmsAreDeleted() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(7, 0, WEEKDAYS, true, "Work")),
++                slots(used(0, 5, 0, 0, true, "old"), used(1, 7, 0, WEEKDAYS, true, "Work"), used(2, 22, 0, 0, false, "")));
++
++        assertEquals(2, plan.changes.size());
++        assertEquals(Op.DELETE, plan.changes.get(0).op);
++        assertEquals(0, plan.changes.get(0).position);
++        assertNull(plan.changes.get(0).spec);
++        assertEquals(Op.DELETE, plan.changes.get(1).op);
++        assertEquals(2, plan.changes.get(1).position);
++    }
++
++    @Test
++    public void emptyRequestDeletesEverything() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.emptyList(),
++                slots(used(0, 5, 0, 0, true, ""), free(1), used(2, 6, 0, 0, false, "")));
++
++        assertEquals(2, plan.count(Op.DELETE));
++        assertEquals(0, plan.assignedPositions.length);
++    }
++
++    @Test
++    public void duplicateOnDeviceIsRemoved() {
++        // e.g. a create that was retried before the device confirmed the first one
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(7, 0, WEEKDAYS, true, "Work")),
++                slots(used(0, 7, 0, WEEKDAYS, true, "Work"), used(1, 7, 0, WEEKDAYS, true, "")));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.DELETE, plan.changes.get(0).op);
++        assertEquals(1, plan.changes.get(0).position);
++        assertArrayEquals(new int[]{0}, plan.assignedPositions);
++    }
++
++    @Test
++    public void identicalRequestedAlarmsEachGetASlot() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(7, 0, 0, true, "a"), spec(7, 0, 0, true, "b")),
++                slots(used(0, 7, 0, 0, true, "a"), free(1)));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.CREATE, plan.changes.get(0).op);
++        assertArrayEquals(new int[]{0, 1}, plan.assignedPositions);
++    }
++
++    @Test
++    public void titleOnlyChangeDoesNotTouchTheDevice() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(7, 0, WEEKDAYS, true, "Work (new label)")),
++                slots(used(0, 7, 0, WEEKDAYS, true, "Work")));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.RETITLE, plan.changes.get(0).op);
++        assertFalse(plan.hasDeviceChanges());
++    }
++
++    @Test
++    public void nullAndEmptyTitlesAreEqual() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(7, 0, 0, true, null)),
++                slots(used(0, 7, 0, 0, true, "")));
++
++        assertTrue(plan.changes.isEmpty());
++    }
++
++    @Test
++    public void smartWakeupAlarmIsRewrittenAsNormalAlarm() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Collections.singletonList(spec(7, 0, 0, true, "")),
++                slots(new Slot(0, false, true, true, 7, 0, 0, "")));
++
++        assertEquals(1, plan.changes.size());
++        assertEquals(Op.EDIT, plan.changes.get(0).op);
++    }
++
++    @Test
++    public void requestLargerThanDeviceIsTruncatedFromTheEnd() {
++        final Plan plan = AlarmMirrorPlanner.plan(
++                Arrays.asList(spec(1, 0, 0, true, ""), spec(2, 0, 0, true, ""), spec(3, 0, 0, true, "")),
++                slots(free(0), free(1)));
++
++        assertEquals(1, plan.dropped);
++        assertEquals(2, plan.count(Op.CREATE));
++        assertArrayEquals(new int[]{0, 1}, plan.assignedPositions);
++        for (final Change change : plan.changes) {
++            assertTrue(change.spec.hour == 1 || change.spec.hour == 2);
++        }
++    }
++
++    @Test
++    public void planIsIdempotentOnceApplied() {
++        final List<Spec> desired = Arrays.asList(
++                spec(6, 0, WEEKDAYS, true, "Early"),
++                spec(7, 0, Alarm.ALARM_SAT | Alarm.ALARM_SUN, true, "Weekend"),
++                spec(12, 0, 0, false, "Lunch"));
++        final List<Slot> slots = slots(used(0, 5, 0, 0, true, "x"), free(1), used(2, 6, 0, WEEKDAYS, false, "Early"), free(3));
++
++        final Plan first = AlarmMirrorPlanner.plan(desired, slots);
++        assertTrue(first.hasDeviceChanges());
++
++        // apply the plan to the slots, as AlarmMirror does with the database
++        final List<Slot> after = new ArrayList<>();
++        for (final Slot slot : slots) {
++            Slot result = slot;
++            for (final Change change : first.changes) {
++                if (change.position != slot.position) {
++                    continue;
++                }
++                if (change.op == Op.DELETE) {
++                    result = free(slot.position);
++                } else {
++                    result = used(slot.position, change.spec.hour, change.spec.minute, change.spec.repetition, change.spec.enabled, change.spec.title);
++                }
++            }
++            after.add(result);
++        }
++
++        final Plan second = AlarmMirrorPlanner.plan(desired, after);
++        assertTrue(second.changes.isEmpty());
++        assertArrayEquals(first.assignedPositions, second.assignedPositions);
++    }
++}
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java
+new file mode 100644
+index 00000000..e260260b
+--- /dev/null
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java
+@@ -0,0 +1,497 @@
++package nodomain.freeyourgadget.gadgetbridge.externalevents;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertTrue;
++import static org.robolectric.Shadows.shadowOf;
++
++import android.app.Application;
++import android.content.Intent;
++import android.content.SharedPreferences;
++
++import org.json.JSONArray;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TestName;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import nodomain.freeyourgadget.gadgetbridge.GBApplication;
++import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
++import nodomain.freeyourgadget.gadgetbridge.devices.DeviceCoordinator;
++import nodomain.freeyourgadget.gadgetbridge.devices.test.TestDeviceCoordinator;
++import nodomain.freeyourgadget.gadgetbridge.entities.Alarm;
++import nodomain.freeyourgadget.gadgetbridge.impl.GBDevice;
++import nodomain.freeyourgadget.gadgetbridge.model.DeviceService;
++import nodomain.freeyourgadget.gadgetbridge.model.DeviceType;
++import nodomain.freeyourgadget.gadgetbridge.service.DeviceCommunicationService;
++import nodomain.freeyourgadget.gadgetbridge.test.TestBase;
++import nodomain.freeyourgadget.gadgetbridge.util.AlarmUtils;
++
++/**
++ * Drives {@link AlarmMirror} through {@link DeviceAlarmReceiver} as a third-party app would,
++ * and simulates the device support callbacks ({@link AlarmMirror#onAlarmsFetchStarted},
++ * {@link AlarmMirror#onAlarmsFetched}). Device replies are simulated by editing the database.
++ */
++public class AlarmMirrorTest extends TestBase {
++    private static final String REPLY_PACKAGE = "com.example.alarmsync";
++    private static final String WEEKDAYS_JSON = "[2,3,4,5,6]";
++
++    @Rule
++    public final TestName testName = new TestName();
++
++    private final DeviceAlarmReceiver receiver = new DeviceAlarmReceiver();
++    private GBDevice device;
++    private int broadcastsSeen;
++
++    @Override
++    public void setUp() throws Exception {
++        super.setUp();
++        AlarmMirror.get().reset();
++
++        final int suffix = Math.abs(testName.getMethodName().hashCode()) % 256;
++        device = new ThreeSlotTestDevice(String.format("AA:BB:CC:DD:EF:%02X", suffix));
++        device.setState(GBDevice.State.INITIALIZED);
++        DBHelper.getDevice(device, daoSession);
++        registerDeviceWithManager(device);
++
++        prefs().edit().clear().putBoolean("third_party_apps_set_alarms", true).commit();
++
++        // all slots are unused, as after reading an empty alarm list from the device
++        for (int i = 0; i < 3; i++) {
++            storeSlot(i, true, false, 6, 30, 0, "");
++        }
++
++        while (nextStartedService() != null) {
++            // drain startup noise
++        }
++        broadcastsSeen = statusBroadcasts().size();
++    }
++
++    @Test
++    public void rejectedWhenThirdPartyAlarmsAreNotAllowed() {
++        prefs().edit().putBoolean("third_party_apps_set_alarms", false).commit();
++
++        sync("[{\"hour\":7,\"minute\":0}]");
++
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++        assertNull(nextStartedService());
++    }
++
++    @Test
++    public void invalidListIsRejected() {
++        sync("[{\"hour\":25,\"minute\":0}]");
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++
++        sync("not json");
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++
++        sync("[{\"hour\":7,\"minute\":0,\"days\":[9]}]");
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++
++        assertNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++        assertNull(nextStartedService());
++    }
++
++    @Test
++    public void createsAlarmsInFreeSlotsAndReportsAssignment() {
++        sync("[{\"hour\":7,\"minute\":0,\"days\":" + WEEKDAYS_JSON + ",\"title\":\"Work\"},"
++                + "{\"hour\":8,\"minute\":30,\"enabled\":false,\"title\":\"Late\"}]");
++
++        final Alarm work = slot(0);
++        assertFalse(work.getUnused());
++        assertTrue(work.getEnabled());
++        assertEquals(7, work.getHour());
++        assertEquals(0, work.getMinute());
++        assertEquals(nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_MON
++                | nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_TUE
++                | nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_WED
++                | nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_THU
++                | nodomain.freeyourgadget.gadgetbridge.model.Alarm.ALARM_FRI, work.getRepetition());
++        assertEquals("Work", work.getTitle());
++
++        final Alarm late = slot(1);
++        assertFalse(late.getUnused());
++        assertFalse(late.getEnabled());
++        assertEquals(0, late.getRepetition());
++
++        assertTrue(slot(2).getUnused());
++
++        assertForwardedAlarms(3);
++        final Intent status = lastStatus();
++        assertEquals(AlarmMirror.STATUS_APPLIED, status.getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertEquals("req-1", status.getStringExtra(AlarmMirror.EXTRA_REQUEST_ID));
++        assertEquals(REPLY_PACKAGE, status.getPackage());
++        assertEquals(3, status.getIntExtra(AlarmMirror.EXTRA_SLOTS, -1));
++        assertEquals(List.of(0, 1), status.getIntegerArrayListExtra(AlarmMirror.EXTRA_ASSIGNED));
++        assertEquals(0, status.getIntExtra(AlarmMirror.EXTRA_DROPPED, -1));
++    }
++
++    @Test
++    public void resendingTheSameListDoesNotTouchTheDevice() {
++        final String list = "[{\"hour\":7,\"minute\":0,\"days\":" + WEEKDAYS_JSON + "}]";
++        sync(list);
++        assertForwardedAlarms(3);
++
++        sync(list);
++
++        assertNull(nextStartedService());
++        assertEquals(AlarmMirror.STATUS_IN_SYNC, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        // never read back from this device, so not verified
++        assertFalse(lastStatus().getBooleanExtra(AlarmMirror.EXTRA_VERIFIED, true));
++    }
++
++    @Test
++    public void storedWhileDisconnectedAndAppliedAfterReconnect() {
++        device.setState(GBDevice.State.NOT_CONNECTED);
++
++        sync("[{\"hour\":6,\"minute\":45}]");
++
++        assertEquals(AlarmMirror.STATUS_PENDING, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNotNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++        assertTrue(slot(0).getUnused());
++        assertNull(nextStartedService());
++
++        // reconnect: the device support reads the alarm list, then reports it
++        device.setState(GBDevice.State.INITIALIZED);
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        assertFalse(slot(0).getUnused());
++        assertEquals(6, slot(0).getHour());
++        assertEquals(45, slot(0).getMinute());
++        assertForwardedAlarms(3);
++        assertEquals(AlarmMirror.STATUS_APPLIED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++    }
++
++    @Test
++    public void waitsForTheDeviceAlarmListAfterConnecting() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++
++        sync("[{\"hour\":6,\"minute\":45}]");
++
++        assertEquals(AlarmMirror.STATUS_PENDING, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNull(nextStartedService());
++
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        assertForwardedAlarms(3);
++        assertEquals(AlarmMirror.STATUS_APPLIED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++    }
++
++    @Test
++    public void readBackConfirmsTheDeviceMatches() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++
++        // the device accepted the alarm; the read-back leaves the database as it is
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        assertNull(nextStartedService());
++        final Intent status = lastStatus();
++        assertEquals(AlarmMirror.STATUS_IN_SYNC, status.getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertTrue(status.getBooleanExtra(AlarmMirror.EXTRA_VERIFIED, false));
++    }
++
++    @Test
++    public void onlyAComparisonRightAfterAReadBackIsVerified() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        final String list = "[{\"hour\":6,\"minute\":45,\"days\":" + WEEKDAYS_JSON + "}]";
++        sync(list);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertTrue(lastStatus().getBooleanExtra(AlarmMirror.EXTRA_VERIFIED, false));
++
++        // the device may have changed its alarms since (one-time alarms switch themselves off)
++        sync(list);
++        assertEquals(AlarmMirror.STATUS_IN_SYNC, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertFalse(lastStatus().getBooleanExtra(AlarmMirror.EXTRA_VERIFIED, true));
++    }
++
++    @Test
++    public void deviceProblemPausesTheMirrorUntilACleanRead() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        sync("[{\"hour\":6,\"minute\":45}]");
++        AlarmMirror.get().onDeviceProblem(getContext(), device, "IDs outside the slots");
++
++        assertEquals(AlarmMirror.STATUS_FAILED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertEquals("IDs outside the slots", lastStatus().getStringExtra(AlarmMirror.EXTRA_MESSAGE));
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertEquals(AlarmMirror.STATUS_FAILED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNull("nothing is created while paused", nextStartedService());
++
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertEquals(AlarmMirror.STATUS_APPLIED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertForwardedAlarms(3);
++    }
++
++    @Test
++    public void oversizedOrDeeplyNestedListsAreRejectedBeforeParsing() {
++        final StringBuilder deep = new StringBuilder();
++        for (int i = 0; i < 100_000; i++) {
++            deep.append('[');
++        }
++        sync(deep.toString());
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++
++        final StringBuilder nested = new StringBuilder("[{\"hour\":7,\"minute\":0,\"days\":[[1]]}]");
++        sync(nested.toString());
++        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertEquals(3, AlarmMirror.nestingDepth("[{\"title\":\"[[[{{\",\"days\":[1]}]"));
++        assertNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++    }
++
++    @Test
++    public void repliesGoOnlyToTheIdentifiedSender() {
++        // before Android 14 the sender cannot be identified
++        assertEquals(REPLY_PACKAGE, AlarmMirror.replyPackageFor(REPLY_PACKAGE, false, null));
++        // Android 14+: the requested package must be the sender
++        assertEquals(REPLY_PACKAGE, AlarmMirror.replyPackageFor(REPLY_PACKAGE, true, REPLY_PACKAGE));
++        assertNull(AlarmMirror.replyPackageFor(REPLY_PACKAGE, true, null));
++        assertNull(AlarmMirror.replyPackageFor(REPLY_PACKAGE, true, "com.example.other"));
++        assertNull(AlarmMirror.replyPackageFor("not a package", false, null));
++        assertNull(AlarmMirror.replyPackageFor(null, true, REPLY_PACKAGE));
++    }
++
++    @Test
++    public void repliesDoNotContainAlarmTitles() {
++        sync("[{\"hour\":7,\"minute\":0,\"title\":\"Doctor appointment\"}]");
++        final String deviceAlarms = lastStatus().getStringExtra(AlarmMirror.EXTRA_DEVICE_ALARMS);
++        assertNotNull(deviceAlarms);
++        assertTrue(deviceAlarms.contains("\"hour\":7"));
++        assertFalse(deviceAlarms.contains("Doctor"));
++        assertEquals("Doctor appointment", slot(0).getTitle());
++    }
++
++    @Test
++    public void newListIsHeldBackUntilCreatedAlarmsAreConfirmed() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++
++        // a second list arrives before the device confirmed the created alarm
++        sync("[{\"hour\":6,\"minute\":45},{\"hour\":9,\"minute\":0}]");
++        assertEquals(AlarmMirror.STATUS_PENDING, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNull(nextStartedService());
++
++        // confirmation: the latest list is applied
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertForwardedAlarms(3);
++        assertFalse(slot(1).getUnused());
++        assertEquals(9, slot(1).getHour());
++    }
++
++    @Test
++    public void changesMadeOnTheDeviceAreReverted() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        // the user disabled the alarm on the band and added another one there
++        storeSlot(0, false, false, 6, 45, 0, "");
++        storeSlot(2, false, true, 12, 0, 0, "");
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        assertForwardedAlarms(3);
++        assertTrue(slot(0).getEnabled());
++        assertTrue(slot(2).getUnused());
++        assertEquals(AlarmMirror.STATUS_APPLIED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++    }
++
++    @Test
++    public void givesUpAfterRepeatedRejectionByTheDevice() {
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++
++        for (int attempt = 1; attempt <= AlarmMirror.MAX_ATTEMPTS; attempt++) {
++            storeSlot(0, true, false, 6, 30, 0, ""); // the device dropped it again
++            AlarmMirror.get().onAlarmsFetched(getContext(), device);
++            assertForwardedAlarms(3);
++        }
++
++        storeSlot(0, true, false, 6, 30, 0, "");
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertNull(nextStartedService());
++        assertEquals(AlarmMirror.STATUS_FAILED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++
++        // a reconnection starts over
++        AlarmMirror.get().onAlarmsFetchStarted(device);
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertForwardedAlarms(3);
++    }
++
++    @Test
++    public void emptyListDeletesAllDeviceAlarms() {
++        storeSlot(0, false, true, 5, 0, 0, "x");
++        storeSlot(2, false, false, 22, 0, 0, "y");
++
++        sync("[]");
++
++        assertTrue(slot(0).getUnused());
++        assertTrue(slot(2).getUnused());
++        assertForwardedAlarms(3);
++    }
++
++    @Test
++    public void listLongerThanTheDeviceIsTruncated() {
++        sync("[{\"hour\":1,\"minute\":0},{\"hour\":2,\"minute\":0},{\"hour\":3,\"minute\":0},{\"hour\":4,\"minute\":0}]");
++
++        assertEquals(1, lastStatus().getIntExtra(AlarmMirror.EXTRA_DROPPED, -1));
++        assertEquals(1, slot(0).getHour());
++        assertEquals(2, slot(1).getHour());
++        assertEquals(3, slot(2).getHour());
++    }
++
++    @Test
++    public void stopForgetsTheListWithoutTouchingTheDevice() {
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++
++        receiver.onReceive(getContext(), baseIntent().putExtra(AlarmMirror.EXTRA_STOP, true));
++
++        assertEquals(AlarmMirror.STATUS_STOPPED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
++        assertNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++        assertFalse(slot(0).getUnused());
++        assertNull(nextStartedService());
++
++        // a device-side change is no longer reverted
++        storeSlot(0, false, false, 6, 45, 0, "");
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++        assertNull(nextStartedService());
++    }
++
++    @Test
++    public void disallowingThirdPartyAlarmsPausesTheMirror() {
++        sync("[{\"hour\":6,\"minute\":45}]");
++        assertForwardedAlarms(3);
++        prefs().edit().putBoolean("third_party_apps_set_alarms", false).commit();
++
++        storeSlot(0, true, false, 6, 30, 0, "");
++        AlarmMirror.get().onAlarmsFetched(getContext(), device);
++
++        assertNull(nextStartedService());
++        assertTrue(slot(0).getUnused());
++    }
++
++    @Test
++    public void invalidReplyPackageIsIgnored() {
++        receiver.onReceive(getContext(), new Intent(AlarmMirror.COMMAND_SYNC_ALARMS)
++                .putExtra(DeviceAlarmReceiver.EXTRA_MAC_ADDR, device.getAddress())
++                .putExtra(AlarmMirror.EXTRA_ALARMS, "[]")
++                .putExtra(AlarmMirror.EXTRA_REPLY_PACKAGE, "not a package; rm"));
++
++        assertEquals(broadcastsSeen, statusBroadcasts().size());
++    }
++
++    @Test
++    public void storedListIsNormalized() throws Exception {
++        sync("[{\"hour\":7,\"minute\":5,\"days\":[1,7],\"title\":\"Weekend\",\"extra\":1}]");
++
++        final JSONArray stored = new JSONArray(prefs().getString(AlarmMirror.PREF_SPEC, null));
++        assertEquals(1, stored.length());
++        assertEquals("Weekend", stored.getJSONObject(0).getString("title"));
++        assertEquals(2, stored.getJSONObject(0).getJSONArray("days").length());
++        assertTrue(stored.getJSONObject(0).getBoolean("enabled"));
++    }
++
++    // ---- helpers ----
++
++    private SharedPreferences prefs() {
++        return GBApplication.getDeviceSpecificSharedPrefs(device.getAddress());
++    }
++
++    private Intent baseIntent() {
++        return new Intent(AlarmMirror.COMMAND_SYNC_ALARMS)
++                .setPackage("nodomain.freeyourgadget.gadgetbridge")
++                .putExtra(DeviceAlarmReceiver.EXTRA_MAC_ADDR, device.getAddress())
++                .putExtra(AlarmMirror.EXTRA_REQUEST_ID, "req-1")
++                .putExtra(AlarmMirror.EXTRA_REPLY_PACKAGE, REPLY_PACKAGE);
++    }
++
++    private void sync(final String json) {
++        receiver.onReceive(getContext(), baseIntent().putExtra(AlarmMirror.EXTRA_ALARMS, json));
++    }
++
++    private void storeSlot(final int position, final boolean unused, final boolean enabled,
++                           final int hour, final int minute, final int repetition, final String title) {
++        final Alarm alarm = AlarmUtils.createDefaultAlarm(daoSession, device, position);
++        assertNotNull(alarm);
++        alarm.setUnused(unused);
++        alarm.setEnabled(enabled);
++        alarm.setHour(hour);
++        alarm.setMinute(minute);
++        alarm.setRepetition(repetition);
++        alarm.setTitle(title);
++        DBHelper.store(alarm);
++    }
++
++    private Alarm slot(final int position) {
++        for (final Alarm alarm : DBHelper.getAlarmsWithDefaults(device)) {
++            if (alarm.getPosition() == position) {
++                return alarm;
++            }
++        }
++        throw new AssertionError("no slot " + position);
++    }
++
++    private List<Intent> statusBroadcasts() {
++        final List<Intent> result = new ArrayList<>();
++        for (final Intent intent : shadowOf((Application) app).getBroadcastIntents()) {
++            if (AlarmMirror.ACTION_SYNC_ALARMS_STATUS.equals(intent.getAction())) {
++                result.add(intent);
++            }
++        }
++        return result;
++    }
++
++    private Intent lastStatus() {
++        final List<Intent> broadcasts = statusBroadcasts();
++        assertTrue("no status broadcast", broadcasts.size() > broadcastsSeen);
++        return broadcasts.get(broadcasts.size() - 1);
++    }
++
++    private Intent nextStartedService() {
++        return shadowOf((Application) app).getNextStartedService();
++    }
++
++    private void assertForwardedAlarms(final int expectedCount) {
++        final Intent intent = nextStartedService();
++        assertNotNull("alarms were not sent to the device", intent);
++        assertEquals(DeviceCommunicationService.class.getName(), intent.getComponent().getClassName());
++        assertEquals(DeviceService.ACTION_SET_ALARMS, intent.getAction());
++        final ArrayList<?> alarms = (ArrayList<?>) intent.getSerializableExtra(DeviceService.EXTRA_ALARMS);
++        assertNotNull(alarms);
++        assertEquals(expectedCount, alarms.size());
++        assertNull("more than one send", nextStartedService());
++    }
++
++    private static final class ThreeSlotTestDevice extends GBDevice {
++        private final DeviceCoordinator coordinator = new TestDeviceCoordinator() {
++            @Override
++            public int getAlarmSlotCount(final GBDevice device) {
++                return 3;
++            }
++        };
++
++        private ThreeSlotTestDevice(final String address) {
++            super(address, "Testie", "Test Alias", "Test Folder", DeviceType.TEST);
++        }
++
++        @Override
++        public DeviceCoordinator getDeviceCoordinator() {
++            return coordinator;
++        }
++    }
++}

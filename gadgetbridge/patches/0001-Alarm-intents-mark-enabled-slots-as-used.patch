@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 16:49:45 +0000
+Subject: [PATCH 1/6] Alarm intents: mark enabled slots as used
+
+DeviceAlarmReceiver.SET_ALARM picks a free slot and enables it, but never
+cleared the slot's unused flag. Xiaomi and Zepp OS flag slots that do not
+exist on the device as unused after reading the device alarms, and skip
+unused slots when sending, so the alarm was stored but never reached the
+device.
+---
+ .../externalevents/DeviceAlarmReceiver.java   |  6 ++++
+ .../DeviceAlarmReceiverTest.java              | 29 +++++++++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
+index b4ddb913..9feb2712 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiver.java
+@@ -218,6 +218,12 @@ public class DeviceAlarmReceiver extends BroadcastReceiver {
+     }
+ 
+     private static void updateAlarm(Alarm alarm, boolean enable, int hour, int minute, int repetition, String title) {
++        if (enable) {
++            // Slots that do not exist on the device are flagged unused (e.g. by Xiaomi and Zepp OS
++            // after reading the device alarms) and are skipped when sending, so an enabled alarm
++            // must be marked as used or it never reaches the device.
++            alarm.setUnused(false);
++        }
+         alarm.setHour(hour);
+         alarm.setMinute(minute);
+         alarm.setRepetition(repetition);
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiverTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiverTest.java
+index 6d3a17ff..6f4ba12b 100644
+--- a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiverTest.java
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/DeviceAlarmReceiverTest.java
+@@ -133,6 +133,35 @@ public class DeviceAlarmReceiverTest extends TestBase {
+         assertNull(getNextStartedService());
+     }
+ 
++    @Test
++    public void setAlarm_marksUnusedSlotAsUsed() {
++        // Devices that read their alarms back (Xiaomi, Zepp OS) flag slots that do not exist on
++        // the device as unused; those slots are skipped when sending unless marked as used.
++        storeAlarm(0, false, 6, 30, 0, "");
++        final Alarm unused = getAlarm(0);
++        unused.setUnused(true);
++        DBHelper.store(unused);
++
++        receiver.onReceive(getContext(), setAlarmIntent(7, 30, "Morning run"));
++
++        final Alarm alarm = getAlarm(0);
++        assertTrue(alarm.getEnabled());
++        assertFalse(alarm.getUnused());
++        assertForwardedAlarmUpdate(getNextStartedService(), 3);
++    }
++
++    @Test
++    public void dismissAlarm_keepsUnusedFlag() {
++        storeAlarm(0, true, 6, 30, 0, "Wake up");
++
++        receiver.onReceive(getContext(), baseIntent(DeviceAlarmReceiver.COMMAND_DISMISS_ALARM)
++                .putExtra(DeviceAlarmReceiver.EXTRA_ALARM_SEARCH_MODE, DeviceAlarmReceiver.ALARM_SEARCH_MODE_ALL));
++
++        final Alarm alarm = getAlarm(0);
++        assertFalse(alarm.getEnabled());
++        assertFalse(alarm.getUnused());
++    }
++
+     @Test
+     public void setAlarm_skipsDismissedAlarmWithTitleAndUsesUntitledSlot() {
+         storeAlarm(0, false, 6, 30, 0, "protected personal alarm");

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alarma build <alarma@localhost>
+Date: Fri, 11 Dec 2026 16:52:44 +0000
+Subject: [PATCH 5/6] Xiaomi Smart Band 11: also match the advertised name
+ without a space
+
+Some units advertise as "Xiaomi Smart Band11 A0D6" (#6919, M2616B1,
+firmware 4.100.156) rather than "Xiaomi Smart Band 11 3C8D" (#7054).
+---
+ .../devices/xiaomi/watches/MiBand11Coordinator.java            | 3 ++-
+ .../freeyourgadget/gadgetbridge/devices/BluetoothNameTest.java | 2 ++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11Coordinator.java b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11Coordinator.java
+index 62e16735..a73bf4dd 100644
+--- a/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11Coordinator.java
++++ b/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/xiaomi/watches/MiBand11Coordinator.java
+@@ -38,7 +38,8 @@ public class MiBand11Coordinator extends MiBand10Coordinator {
+ 
+     @Override
+     protected Pattern getSupportedDeviceName() {
+-        return Pattern.compile("^Xiaomi Smart Band 11 [0-9A-F]{4}$");
++        // Both forms were observed: "Xiaomi Smart Band 11 3C8D" (#7054), "Xiaomi Smart Band11 A0D6" (#6919)
++        return Pattern.compile("^Xiaomi Smart Band ?11 [0-9A-F]{4}$");
+     }
+ 
+     @Override
+diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/BluetoothNameTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/BluetoothNameTest.java
+index 12b96e17..7fd5c63e 100644
+--- a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/BluetoothNameTest.java
++++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/devices/BluetoothNameTest.java
+@@ -49,6 +49,8 @@ public class BluetoothNameTest extends TestBase {
+             put("Mi Smart Band 4C_D77E", DeviceType.MIBAND4C);
+             put("Xiaomi Band 9 Active AB01", DeviceType.MIBAND9ACTIVE);
+             put("Xiaomi Band 11 Active D1F4", DeviceType.MIBAND11ACTIVE); // #7239
++            put("Xiaomi Smart Band 11 3C8D", DeviceType.MIBAND11); // #7054
++            put("Xiaomi Smart Band11 A0D6", DeviceType.MIBAND11); // #6919
+             put("vívoactive 3 Music", DeviceType.GARMIN_VIVOACTIVE_3_MUSIC); // #6619
+             put("vívoactive 6", DeviceType.GARMIN_VIVOACTIVE_6);
+             put("CIRQA Smart Band", DeviceType.GARMIN_CIRQA); // matrix
