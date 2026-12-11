@@ -32,8 +32,8 @@ from. Replies never contain alarm titles.
  .../externalevents/AlarmMirrorPlanner.java    | 271 ++++++++
  .../externalevents/DeviceAlarmReceiver.java   |  14 +-
  .../AlarmMirrorPlannerTest.java               | 242 +++++++
- .../externalevents/AlarmMirrorTest.java       | 497 ++++++++++++++
- 5 files changed, 1644 insertions(+), 1 deletion(-)
+ .../externalevents/AlarmMirrorTest.java       | 526 +++++++++++++++
+ 5 files changed, 1673 insertions(+), 1 deletion(-)
  create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirror.java
  create mode 100644 app/src/main/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlanner.java
  create mode 100644 app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorPlannerTest.java
@@ -1239,10 +1239,10 @@ index 00000000..f0ce6abb
 +}
 diff --git a/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java
 new file mode 100644
-index 00000000..e260260b
+index 00000000..8fe1c0e3
 --- /dev/null
 +++ b/app/src/test/java/nodomain/freeyourgadget/gadgetbridge/externalevents/AlarmMirrorTest.java
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,526 @@
 +package nodomain.freeyourgadget.gadgetbridge.externalevents;
 +
 +import static org.junit.Assert.assertEquals;
@@ -1253,13 +1253,16 @@ index 00000000..e260260b
 +import static org.robolectric.Shadows.shadowOf;
 +
 +import android.app.Application;
++import android.app.BroadcastOptions;
 +import android.content.Intent;
 +import android.content.SharedPreferences;
++import android.os.Bundle;
 +
 +import org.json.JSONArray;
 +import org.junit.Rule;
 +import org.junit.Test;
 +import org.junit.rules.TestName;
++import org.robolectric.annotation.Config;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -1490,6 +1493,32 @@ index 00000000..e260260b
 +        assertEquals(AlarmMirror.STATUS_REJECTED, lastStatus().getStringExtra(AlarmMirror.EXTRA_STATUS));
 +        assertEquals(3, AlarmMirror.nestingDepth("[{\"title\":\"[[[{{\",\"days\":[1]}]"));
 +        assertNull(prefs().getString(AlarmMirror.PREF_SPEC, null));
++    }
++
++    @Test
++    @Config(sdk = 35)
++    public void onAndroid14ARequestWithoutSenderIdentityIsAppliedWithoutReplies() {
++        // Robolectric delivers broadcasts without a sender identity, as Android does when the
++        // sending app does not share it
++        sync("[{\"hour\":7,\"minute\":0,\"days\":" + WEEKDAYS_JSON + "}]");
++
++        assertForwardedAlarms(3);
++        assertEquals("no status replies", broadcastsSeen, statusBroadcasts().size());
++    }
++
++    @Test
++    @Config(sdk = 35)
++    public void onAndroid14RepliesShareGadgetbridgesIdentity() {
++        // as DeviceAlarmReceiver calls it once Android reports the sender
++        AlarmMirror.get().handleSyncRequest(getContext(),
++                baseIntent().putExtra(AlarmMirror.EXTRA_ALARMS, "[{\"hour\":7,\"minute\":0}]"),
++                device, true, REPLY_PACKAGE);
++
++        final Intent status = lastStatus();
++        assertEquals(REPLY_PACKAGE, status.getPackage());
++        final Bundle options = shadowOf((Application) app).getBroadcastOptions(status);
++        assertNotNull("reply sent without broadcast options", options);
++        assertTrue(BroadcastOptions.fromBundle(options).isShareIdentityEnabled());
 +    }
 +
 +    @Test

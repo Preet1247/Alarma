@@ -13,7 +13,7 @@ Last updated: 2026-12-11.
 | 5. Sync engine | implemented: local database, content matching, duplicate prevention, retries, verification |
 | 6. Background sync | implemented: system broadcasts + JobScheduler; Gadgetbridge re-applies on reconnect |
 | 7. Privacy | done: no internet, no telemetry, no root, minimal permissions, backups excluded |
-| 8. Testing | **automated tests pass (Gadgetbridge 73, companion 66); code review done and findings fixed; hardware tests not run** |
+| 8. Testing | **automated tests pass (Gadgetbridge 75, companion 67); code review done and findings fixed; hardware tests not run** |
 
 ## Acceptance criteria
 
@@ -43,7 +43,9 @@ Last updated: 2026-12-11.
 * **Hardware testing** (device baseline, P/F/R/B tests): this work was done in a cloud
   environment with no connection to your phone. Run the scripts on your Windows PC with the
   phone connected over USB; [TEST_PLAN.md](TEST_PLAN.md) lists each step and its pass rule.
-* **Band 11 protocol variant**: decided by test P1.
+* **Band 11 protocol variant**: decided by test P1. As of 2026-12-11 no upstream report mentions
+  alarms on a Band 11 (see [BAND11_PROTOCOL.md](BAND11_PROTOCOL.md#upstream-reports-checked-2026-12-11)).
+* **End-to-end run on an emulator**: not possible here (no hardware virtualisation).
 * **Full alarm list on One UI**: decided by whether `READ_ALARM` is grantable on your phone
   (`collect-baseline.ps1`).
 

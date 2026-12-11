@@ -7,9 +7,11 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
+import android.app.BroadcastOptions;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.Intent;
+import android.os.Bundle;
 
 import org.junit.Test;
 
@@ -279,5 +281,17 @@ public class SyncEngineTest extends AndroidTestBase {
         assertEquals("[{\"hour\":" + t.getHour() + ",\"minute\":" + t.getMinute() + ",\"days\":[" + calendarDay
                 + "],\"enabled\":true,\"title\":\"Flight\"}]", lastSync().getStringExtra(Gadgetbridge.EXTRA_ALARMS));
         assertEquals("weekday", row("samsung:3").bandMapping);
+    }
+
+    @Test
+    public void requestsShareThisAppsIdentityWithGadgetbridge() {
+        // Android 14+: Gadgetbridge only replies to a sender it can identify
+        twoSamsungAlarms();
+        grantReadAlarm();
+        SyncEngine.sync(app, "test", false);
+
+        final Bundle options = shadowOf(app).getBroadcastOptions(lastSync());
+        assertNotNull("request sent without broadcast options", options);
+        assertTrue(BroadcastOptions.fromBundle(options).isShareIdentityEnabled());
     }
 }

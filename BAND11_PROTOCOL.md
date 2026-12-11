@@ -7,6 +7,22 @@ variant, not because anyone has shown its alarm messages. The brief says not to 
 so the implementation lets you switch the variant per device and the test plan starts with
 the test that decides it (P1).
 
+## Upstream reports (checked 2026-12-11)
+
+* Upstream Gadgetbridge `master` is still at the pinned commit `00d8747a`; PR #6910 (Band 10
+  alarms) is open, and its alarm code was last changed on 2026-10-02, the version in patch 0002.
+* Band 11 support came with upstream PR #7054 (October 2026), tested on "Xiaomi Smart Band 11
+  3C8D", hardware M2616B1, firmware 4.100.139: it connected and initialised. Issue #6919 reports
+  a Chinese-market Band 11 (`miwear.watch.q66cn`) on firmware HyperOS 4.100.156.
+* Later Band 11 issues (#7262, #7375, #7450, #7602) are about sleep, steps and workout parsing.
+  **None of the upstream reports mentions alarms on a Band 11**, so the protocol question below
+  is still open.
+* The "Xiaomi Smart Band 11 Active" is a different device with its own driver
+  (`MiBand11ActiveCoordinator`, generic Xiaomi code, legacy alarm protocol). Patch 0005's name
+  pattern does not match it.
+* The Band 11 auth key comes from the Xiaomi account; it is not a Zepp device, so Zepp-based key
+  extraction does not work for it (issue #6919).
+
 ## Transport
 
 * Bluetooth Classic SPP (`XiaomiSppSupport`), Xiaomi protobuf "Command" messages, encrypted

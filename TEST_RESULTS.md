@@ -4,8 +4,8 @@ Last updated: 2026-12-11.
 
 | Level | Result |
 |---|---|
-| Automated: Gadgetbridge patches | **73 / 73 pass** |
-| Automated: Alarma Sync | **66 / 66 pass**, lint 0 errors |
+| Automated: Gadgetbridge patches | **75 / 75 pass** |
+| Automated: Alarma Sync | **67 / 67 pass**, lint 0 errors |
 | Builds | both release APKs built from source and inspected |
 | Code review | 12 findings, all fixed (see [Code review](#code-review)) |
 | **Hardware** | **not run.** No phone, band or adb connection was available to this work |
@@ -17,8 +17,9 @@ Band 11 accepts the alarm commands or that its alarms ring.** Only the hardware 
 ## Environment
 
 Linux container, OpenJDK 21, Gradle 9.9.3, Android Gradle Plugin 9.5.3, Robolectric 4.18.1.
-Gadgetbridge tests run on Robolectric SDK 24 (upstream's setting); companion Android tests on
-SDK 35. No emulator (no hardware virtualisation available), no device.
+Gadgetbridge tests run on Robolectric SDK 24 (upstream's setting), except two that run on
+SDK 35 to cover the Android 14+ code; companion Android tests run on SDK 35. No device, and no
+emulator: this machine has no hardware virtualisation, which Android 14+ emulator images need.
 
 ## Gadgetbridge (Alarma patches)
 
@@ -33,19 +34,28 @@ Command, in the build work directory:
 | Test class | Tests | Result | What it covers |
 |---|---|---|---|
 | `AlarmMirrorPlannerTest` | 15 | pass | matching by content, edit in place, create in lowest free slot, delete leftovers, duplicate removal, idempotence, truncation to the slot count, smart-wake-up slots rewritten |
-| `AlarmMirrorTest` | 21 | pass | permission gate, invalid input, stored while disconnected and applied after reconnect, waits for the alarm list, read-back verification, reverts changes made on the band, attempt limit, stop, pause on device problems, size/depth limits, replies only to the identified sender, no titles in replies |
+| `AlarmMirrorTest` | 23 | pass | permission gate, invalid input, stored while disconnected and applied after reconnect, waits for the alarm list, read-back verification, reverts changes made on the band, attempt limit, stop, pause on device problems, size/depth limits, replies only to the identified sender, no titles in replies; on SDK 35: a request without sender identity is applied but gets no replies, and replies share Gadgetbridge's identity |
 | `DeviceAlarmReceiverTest` | 25 | pass | existing `SET_ALARM` / `DISMISS_ALARM` behaviour plus the unused-slot fix (patch 0001) |
 | `XiaomiScheduleServiceTest` | 11 | pass | Smart Band 10 protocol with captured messages (PR #6910), legacy protocol unchanged for other bands, read-back while mirrored, out-of-range alarm IDs pause the mirror, lost alarm-list request retried once, no comparison while queued changes await acks |
 | `BluetoothNameTest` | 1 | pass | Band 11 name variants (patch 0005) |
-| **Total** | **73** | **73 pass** | |
+| **Total** | **75** | **75 pass** | |
 
 Tests added by the patches: `AlarmMirrorPlannerTest` (all), `AlarmMirrorTest` (all),
 2 in `DeviceAlarmReceiverTest`, 4 in `XiaomiScheduleServiceTest` (the other 7 come from PR
 #6910), and 2 name cases in `BluetoothNameTest`.
 
-Not covered by these tests: the Android 14+ code paths (sender identity on requests and
-replies), because upstream's tests run on SDK 24. The companion's tests cover its side of
-that exchange on SDK 35.
+### Android 14+ sender identity
+
+Robolectric records the options a broadcast is sent with, but does not hand a sender identity to
+receivers. So the tests check each side separately: both apps send with
+`setShareIdentityEnabled(true)` (`onAndroid14RepliesShareGadgetbridgesIdentity`,
+`requestsShareThisAppsIdentityWithGadgetbridge`), and each receiver's decision given a sender
+(`repliesGoOnlyToTheIdentifiedSender`, the `StatusReceiverTest` sender cases). That Android then
+delivers the sender's package was checked in the Android 14 source (`android14-release`):
+`BroadcastRecord` sets `shareIdentity` from the options, and both broadcast queues
+(`BroadcastQueueModernImpl`, `BroadcastQueueImpl`) pass the caller's package to dynamically
+registered receivers (Gadgetbridge's) and to manifest receivers (the companion's), and grant the
+receiver visibility of the sender. Not observed on a device.
 
 ## Alarma Sync (companion)
 
@@ -57,9 +67,9 @@ Command: `cd companion && ./gradlew testDebugUnitTest lintDebug assembleRelease`
 | `DesiredStateTest` | 14 | pass | repeating alarms, one-time alarms → that weekday (never an enabled "once"), held back beyond 7 days, past alarms skipped, disabled alarms, ordering, 64-alarm cap, daylight-saving change, labels |
 | `ProviderValidatorTest` | 15 | pass | consistent data accepted; wrong time, wrong day, missing next alarm rejected; snooze accepted only after the alarm rang and up to 3 h; snoozed one-time alarm shown as off; midnight wrap |
 | `JsonAndNextAlarmTest` | 7 | pass | JSON format sent to Gadgetbridge, escaping, next-alarm conversion |
-| `SyncEngineTest` (Robolectric) | 15 | pass | full list from a fake Samsung Clock provider, change/delete detection, unchanged lists not re-sent, fallback to next alarm (no permission, inconsistent data, unknown schema), brief provider failure holds the band list and retries, lasting failure falls back, other apps' alarms never sent, random request IDs, one-time alarm tomorrow sent as that weekday |
+| `SyncEngineTest` (Robolectric) | 16 | pass | full list from a fake Samsung Clock provider, change/delete detection, unchanged lists not re-sent, fallback to next alarm (no permission, inconsistent data, unknown schema), brief provider failure holds the band list and retries, lasting failure falls back, other apps' alarms never sent, random request IDs, one-time alarm tomorrow sent as that weekday, requests share this app's identity |
 | `StatusReceiverTest` (Robolectric) | 10 | pass | reply handling (verified, queued, no free slot, failed and re-sent); replies for another band, another or missing request ID, another sender, or without sender identity on Android 14+ are ignored |
-| **Total** | **66** | **66 pass** | |
+| **Total** | **67** | **67 pass** | |
 
 Lint (`lintDebug`): 0 errors, 8 warnings (target SDK not the newest, compileSdk 37 available,
 an unnecessary `-v26` folder qualifier, and 5 untranslated UI strings).
@@ -94,7 +104,14 @@ and then deleted. SHA-256 checksums are in `release/SHA256SUMS.txt`.
 * All PowerShell scripts parse without errors in PowerShell 7.7.1.
 * A dry run of each script against a fake `adb` produced the expected adb commands and quoting
   (including the JSON passed to `gb-sync-test.ps1` and the `--eial` day list passed to
-  Samsung Clock in `samsung-clock-test.ps1`).
+  Samsung Clock in `samsung-clock-test.ps1`). The dry run was repeated with a fake `adb` that
+  prints adb's "daemon not running; starting now" message to stderr, as the real one does on
+  its first call; all scripts still work.
+* `gadgetbridge/build.ps1` was run under PowerShell 7 with git set to check out CRLF line
+  endings (Git for Windows' default), twice in the same work directory: the patches applied and
+  the result matched the tested tree exactly. The Gradle step needs Windows (`gradlew.bat`).
+* Windows PowerShell 5.1 itself was not available. The scripts avoid its known pitfall
+  (redirected native stderr becoming a fatal error under `$ErrorActionPreference = "Stop"`).
 * Not run against a real phone.
 
 ## Code review

@@ -72,10 +72,10 @@ patch 0006 (build type) is fork-specific.
 | Test class | Tests | Covers |
 |---|---|---|
 | `AlarmMirrorPlannerTest` | 15 | content matching, edit vs create vs delete, duplicates, slot limits, titles, smart-wakeup slots |
-| `AlarmMirrorTest` | 21 | intent validation, permission gate, pending while disconnected, apply, in-sync verification (only after a read-back), re-apply after fetch, attempt limit, stop, pause on device problems, input size/depth limits, replies only to the identified sender, no titles in replies |
+| `AlarmMirrorTest` | 23 | intent validation, permission gate, pending while disconnected, apply, in-sync verification (only after a read-back), re-apply after fetch, attempt limit, stop, pause on device problems, input size/depth limits, replies only to the identified sender, no titles in replies; two run on SDK 35 for the Android 14+ identity checks |
 | `DeviceAlarmReceiverTest` | 25 (2 new) | the unused-slot fix |
 | `XiaomiScheduleServiceTest` | 11 (from PR #6910, 4 new) | Band 10 protocol with captured messages; legacy behaviour unchanged; read-back while mirrored; out-of-range IDs pause the mirror; lost list request retried once; no comparison while queued changes await acks |
 | `BluetoothNameTest` | 1 (2 new names) | Band 11 name variants |
 
-Result: 73 / 73 pass (see [TEST_RESULTS.md](TEST_RESULTS.md)). These simulate the band; they do
+Result: 75 / 75 pass (see [TEST_RESULTS.md](TEST_RESULTS.md)). These simulate the band; they do
 not prove the band accepts the commands.

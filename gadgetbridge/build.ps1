@@ -31,7 +31,7 @@ if (-not (Test-Path (Join-Path $WorkDir ".git"))) {
 
 Write-Host "== Fetching upstream $commit"
 Invoke-Git -C $WorkDir fetch -q --depth 1 origin $commit
-& git -C $WorkDir am --abort 2>$null
+if (Test-Path (Join-Path $WorkDir ".git\rebase-apply")) { Invoke-Git -C $WorkDir am --abort }
 Invoke-Git -C $WorkDir checkout -q --force --detach $commit
 Invoke-Git -C $WorkDir clean -q -fd
 

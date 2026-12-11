@@ -18,10 +18,25 @@ $script:GadgetbridgePackages = @(
     "nodomain.freeyourgadget.gadgetbridge.nightly",
     "nodomain.freeyourgadget.gadgetbridge.nightly_nopebble")
 
+function Invoke-Native {
+    # Runs a program and returns its standard output as text; standard error goes to
+    # $script:LastNativeError. Windows PowerShell 5.1 turns redirected stderr lines (adb prints
+    # "* daemon not running; starting now" there) into errors, which "Stop" would make fatal,
+    # so the preference is relaxed for this call only.
+    $ErrorActionPreference = "Continue"
+    $out = New-Object System.Collections.Generic.List[string]
+    $err = New-Object System.Collections.Generic.List[string]
+    & $args[0] @($args | Select-Object -Skip 1) 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { $err.Add($_.Exception.Message) } else { $out.Add("$_") }
+    }
+    $script:LastNativeError = $err -join "`n"
+    return $out -join "`n"
+}
+
 function Invoke-Adb {
-    # Runs adb and returns its output as text; throws if adb fails.
-    $output = & $script:Adb @args 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { throw "adb $args failed:`n$output" }
+    # Runs adb and returns its standard output; throws if adb fails.
+    $output = Invoke-Native $script:Adb @args
+    if ($LASTEXITCODE -ne 0) { throw "adb $args failed:`n$output`n$script:LastNativeError" }
     return $output.TrimEnd()
 }
 
@@ -30,9 +45,9 @@ function Invoke-AdbShell([string]$Command) {
 }
 
 function Assert-Device {
-    $state = (& $script:Adb get-state 2>&1 | Out-String).Trim()
+    $state = (Invoke-Native $script:Adb get-state).Trim()
     if ($state -ne "device") {
-        throw "No phone connected (adb get-state: $state). Enable USB debugging and accept the prompt on the phone."
+        throw "No phone connected (adb get-state: $state $script:LastNativeError). Enable USB debugging and accept the prompt on the phone."
     }
 }
 

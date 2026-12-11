@@ -7,3 +7,6 @@
 local.properties
 .gradle/
 .idea/
+# Device reports from collect-baseline.ps1 stay on your PC
+scripts/baseline-*.txt
+baseline-*.txt

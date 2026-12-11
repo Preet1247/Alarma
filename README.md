@@ -59,7 +59,9 @@ time.**
    APK on the phone.
 3. Open **Gadgetbridge (Alarma)**, grant the permissions it asks for (nearby devices,
    notifications), and add the band: *+* → find "Xiaomi Smart Band 11 …" → enter your
-   **auth key** (the same 32-character key you used before).
+   **auth key** (the same 32-character key you used before). If you don't have one yet, see
+   Gadgetbridge's pairing documentation for Xiaomi devices; the Band 11 is not a Zepp device,
+   so Zepp-based key extraction does not work for it.
 4. Android settings → Apps → Gadgetbridge (Alarma) → Battery → **Unrestricted**. Also check
    Settings → Battery → Background usage limits: Gadgetbridge must not be in *Sleeping apps* or
    *Deep sleeping apps* (add it to *Never sleeping apps*).
