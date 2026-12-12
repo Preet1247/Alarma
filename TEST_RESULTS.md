@@ -5,9 +5,9 @@ Last updated: 2026-12-11.
 | Level | Result |
 |---|---|
 | Automated: Gadgetbridge patches | **75 / 75 pass** |
-| Automated: Alarma Sync | **67 / 67 pass**, lint 0 errors |
+| Automated: Alarma Sync | **71 / 71 pass**, lint 0 errors |
 | Builds | both release APKs built from source and inspected |
-| Code review | 12 findings, all fixed (see [Code review](#code-review)) |
+| Code review | 13 findings, all fixed (see [Code review](#code-review)) |
 | **Hardware** | **not run.** No phone, band or adb connection was available to this work |
 
 The automated tests simulate Samsung Clock, Android and the band. **They do not show that the
@@ -68,11 +68,12 @@ Command: `cd companion && ./gradlew testDebugUnitTest lintDebug assembleRelease`
 | `ProviderValidatorTest` | 15 | pass | consistent data accepted; wrong time, wrong day, missing next alarm rejected; snooze accepted only after the alarm rang and up to 3 h; snoozed one-time alarm shown as off; midnight wrap |
 | `JsonAndNextAlarmTest` | 7 | pass | JSON format sent to Gadgetbridge, escaping, next-alarm conversion |
 | `SyncEngineTest` (Robolectric) | 16 | pass | full list from a fake Samsung Clock provider, change/delete detection, unchanged lists not re-sent, fallback to next alarm (no permission, inconsistent data, unknown schema), brief provider failure holds the band list and retries, lasting failure falls back, other apps' alarms never sent, random request IDs, one-time alarm tomorrow sent as that weekday, requests share this app's identity |
+| `BatteryTest` (Robolectric) | 4 | pass | no warning when nothing is restricted; battery-optimised Gadgetbridge, restricted standby bucket, and "may be paused when unused" are reported |
 | `StatusReceiverTest` (Robolectric) | 10 | pass | reply handling (verified, queued, no free slot, failed and re-sent); replies for another band, another or missing request ID, another sender, or without sender identity on Android 14+ are ignored |
-| **Total** | **67** | **67 pass** | |
+| **Total** | **71** | **71 pass** | |
 
-Lint (`lintDebug`): 0 errors, 8 warnings (target SDK not the newest, compileSdk 37 available,
-an unnecessary `-v26` folder qualifier, and 5 untranslated UI strings).
+Lint (`lintDebug`): 0 errors, 12 warnings (target SDK not the newest, compileSdk 37 available,
+an unnecessary `-v26` folder qualifier, and 9 untranslated UI strings).
 
 ### Mutation checks
 
@@ -93,11 +94,12 @@ Built in this environment from the sources in this repository.
 
 | APK | Facts checked |
 |---|---|
-| `release/AlarmaSync-1.0.0.apk` | package `app.alarma.sync` 1.0.0 (1), minSdk 26, targetSdk 35; permissions: only `RECEIVE_BOOT_COMPLETED` and Samsung Clock's `READ_ALARM`; no `INTERNET`; exported components: launcher activity, status receiver, debug receiver (requires `DUMP`), job service (requires `BIND_JOB_SERVICE`) |
+| `release/AlarmaSync-1.1.0.apk` | package `app.alarma.sync` 1.1.0 (2), minSdk 26, targetSdk 35; permissions: only `RECEIVE_BOOT_COMPLETED` and Samsung Clock's `READ_ALARM`; no `INTERNET`; exported components: launcher activity, status receiver, debug receiver (requires `DUMP`), job service (requires `BIND_JOB_SERVICE`) |
 | `release/Gadgetbridge-Alarma-2026.11.1.apk` | built by `gadgetbridge/build.sh` from a clean checkout of the pinned upstream commit with the 6 patches applied (`git am`, no conflicts); package `nodomain.freeyourgadget.gadgetbridge.alarma`, version `2026.11.1-alarma`, label "Gadgetbridge (Alarma)"; no `android.permission.INTERNET` |
 
-Both APKs are signed (APK signature schemes v2 and v3) with a throwaway key created for this release
-and then deleted. SHA-256 checksums are in `release/SHA256SUMS.txt`.
+Both APKs are signed (APK signature schemes v2 and v3) with throwaway keys created for the
+release and then deleted: Gadgetbridge with the first key (unchanged APK), Alarma Sync 1.1.0 with
+a second one. SHA-256 checksums are in `release/SHA256SUMS.txt`.
 
 ## Scripts
 
@@ -133,13 +135,14 @@ was fixed and covered by a test where one is possible.
 | 10 | No limit on the size or nesting of the JSON alarm list. | low | Rejected above 32 KiB or 3 levels before parsing. |
 | 11 | The companion accepted replies without a request ID; request IDs were based on the clock and guessable. | low | Exact match required; IDs are random 64-bit values. |
 | 12 | Battery restrictions (very common on Samsung) silently stop syncing. | medium | The status screen and diagnostics warn when Gadgetbridge is battery optimised or the companion's standby bucket is restricted, with a button to the battery settings; README covers Samsung's sleeping-app lists, which apps cannot read. |
+| 13 | Found later: the companion only runs in the background, so Android's unused-app hibernation (Android 11+) and Samsung's "put unused apps to sleep" could stop it receiving broadcasts after weeks or months. | medium | The app warns when Android may pause it (`isAutoRevokeWhitelisted`) with a button to the setting; setup text, README and test plan ask for both apps in *Never sleeping apps*. Covered by `BatteryTest`. |
 
 ## Hardware tests
 
 **None run.** Record results here when you run [TEST_PLAN.md](TEST_PLAN.md) on your devices.
 
 Devices: Galaxy S24 Ultra (One UI ____, Android ____, Samsung Clock ____), Xiaomi Smart Band 11
-(firmware ____), Gadgetbridge (Alarma) 2026.11.1-alarma, Alarma Sync 1.0.0.
+(firmware ____), Gadgetbridge (Alarma) 2026.11.1-alarma, Alarma Sync 1.1.0.
 Protocol variant that works (P1): ____.
 
 | Id | Result | Notes |
@@ -148,4 +151,4 @@ Protocol variant that works (P1): ____.
 | F1–F14 | not run | |
 | R1–R9 | not run | |
 | B1–B3 | not run | |
-| S1–S6 | S1, S2 checked on the built APKs (see Builds); S3 unit-tested; S5 unit-tested; on-device: not run | |
+| S1–S7 | S1, S2 checked on the built APKs (see Builds); S3 unit-tested; S5 unit-tested; on-device: not run | |

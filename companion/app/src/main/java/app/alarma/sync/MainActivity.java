@@ -35,6 +35,8 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     private TextView statusView;
     private TextView batteryView;
     private Button batteryButton;
+    private TextView unusedView;
+    private Button unusedButton;
     private TextView alarmsView;
     private TextView logView;
     private TextView gbView;
@@ -70,12 +72,21 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         root.addView(batteryView);
         batteryButton = button("Open battery optimisation settings", v -> openBatterySettings());
         root.addView(batteryButton);
+        unusedView = body();
+        unusedView.setText("Android may pause Alarma Sync if you don't open it for a few months. It only runs in "
+                + "the background, so syncing would then stop. Switch off pausing (or removing permissions) "
+                + "for unused apps on its settings page.");
+        root.addView(unusedView);
+        unusedButton = button("Open Alarma Sync's app settings", v -> openUnusedAppSettings());
+        root.addView(unusedButton);
 
         root.addView(heading("Setup"));
         root.addView(text("1. Install the Alarma build of Gadgetbridge and connect your Xiaomi Smart Band 11 in it.\n"
                 + "2. In Gadgetbridge: band settings (gear icon) > Developer settings > Intent API > enable \"Allow 3rd party apps to set alarms\".\n"
                 + "3. Enter the band's MAC address (Gadgetbridge > band > Device info) and switch on automatic sync.\n"
-                + "4. Settings > Apps > Gadgetbridge > Battery: Unrestricted. Keep it out of Sleeping and Deep sleeping apps.\n\n"
+                + "4. For Gadgetbridge and for Alarma Sync: Settings > Apps > (app) > Battery: Unrestricted, and "
+                + "Settings > Battery > Background usage limits > Never sleeping apps: add both. Alarma Sync only runs "
+                + "in the background, so Samsung would otherwise put it to sleep as unused.\n\n"
                 + "While sync is on, the band's alarm list is made to match Samsung Clock: alarms set only on the band "
                 + "or in Gadgetbridge are removed."));
         macInput = new EditText(this);
@@ -192,6 +203,9 @@ public final class MainActivity extends Activity implements SharedPreferences.On
         batteryView.setText(warnings.isEmpty() ? "" : "Battery: " + String.join("\n", warnings));
         batteryView.setVisibility(warnings.isEmpty() ? View.GONE : View.VISIBLE);
         batteryButton.setVisibility(warnings.isEmpty() ? View.GONE : View.VISIBLE);
+        final int unused = Battery.mayBePausedWhenUnused(this) ? View.VISIBLE : View.GONE;
+        unusedView.setVisibility(unused);
+        unusedButton.setVisibility(unused);
 
         final StringBuilder alarms = new StringBuilder();
         for (final AlarmStore.Row row : AlarmStore.get(this).rows()) {
@@ -294,6 +308,16 @@ public final class MainActivity extends Activity implements SharedPreferences.On
             startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
         } catch (final ActivityNotFoundException e) {
             Toast.makeText(this, "Open Settings > Apps > Gadgetbridge > Battery", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @android.annotation.SuppressLint("InlinedApi") // only shown on Android 11+, see Battery.mayBePausedWhenUnused
+    private void openUnusedAppSettings() {
+        final android.net.Uri uri = android.net.Uri.fromParts("package", getPackageName(), null);
+        try {
+            startActivity(new Intent(Intent.ACTION_AUTO_REVOKE_PERMISSIONS, uri));
+        } catch (final ActivityNotFoundException e) {
+            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri));
         }
     }
 

@@ -9,15 +9,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Battery restrictions that can delay or stop syncing. Android reports whether an app is exempt
- * from battery optimisation (any package) and this app's own standby bucket. Samsung's
- * "Sleeping apps" and "Deep sleeping apps" lists cannot be read by apps; the warnings point to them.
+ * Background restrictions that can delay or stop syncing. Android reports whether an app is exempt
+ * from battery optimisation (any package), this app's own standby bucket, and whether this app is
+ * exempt from being paused when unused. Samsung's "Sleeping apps" and "Deep sleeping apps" lists
+ * cannot be read by apps; the warnings point to them.
  */
 final class Battery {
     private Battery() {
     }
 
-    /** Warnings for the status screen; empty if nothing is known to be restricted. */
+    /** Battery warnings for the status screen; empty if nothing is known to be restricted. */
     static List<String> warnings(final Context context, final String gbPackage) {
         final List<String> warnings = new ArrayList<>();
         final PowerManager pm = context.getSystemService(PowerManager.class);
@@ -34,6 +35,16 @@ final class Battery {
         return warnings;
     }
 
+    /**
+     * Whether Android may pause this app after it has not been opened for a few months (unused app
+     * hibernation, Android 11 and later). Receiving broadcasts does not count as use, and a paused
+     * app receives none, so syncing would stop without notice. The user can exempt the app.
+     */
+    static boolean mayBePausedWhenUnused(final Context context) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !context.getPackageManager().isAutoRevokeWhitelisted();
+    }
+
     /** One line per fact, for diagnostics. */
     static String report(final Context context, final String gbPackage) {
         final PowerManager pm = context.getSystemService(PowerManager.class);
@@ -48,6 +59,7 @@ final class Battery {
             sb.append("power save mode: ").append(pm.isPowerSaveMode()).append('\n');
         }
         sb.append("standby bucket: ").append(bucketName(standbyBucket(context))).append('\n');
+        sb.append("may be paused when unused: ").append(mayBePausedWhenUnused(context)).append('\n');
         return sb.toString();
     }
 

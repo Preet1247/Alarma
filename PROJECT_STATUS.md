@@ -13,7 +13,7 @@ Last updated: 2026-12-11.
 | 5. Sync engine | implemented: local database, content matching, duplicate prevention, retries, verification |
 | 6. Background sync | implemented: system broadcasts + JobScheduler; Gadgetbridge re-applies on reconnect |
 | 7. Privacy | done: no internet, no telemetry, no root, minimal permissions, backups excluded |
-| 8. Testing | **automated tests pass (Gadgetbridge 75, companion 67); code review done and findings fixed; hardware tests not run** |
+| 8. Testing | **automated tests pass (Gadgetbridge 75, companion 71); code review done and findings fixed; hardware tests not run** |
 
 ## Acceptance criteria
 
@@ -33,7 +33,7 @@ Last updated: 2026-12-11.
 | Restart recovery works | ✅ code / ⏳ device | boot receiver, persisted jobs; R3–R4 |
 | Offline operation works | ✅ by design / ⏳ device | no network code or permission; R7 |
 | Real Band 11 alarm tested | ❌ **not done** | needs your hardware: P2, F9 |
-| Battery impact evaluated | ⏳ estimated only | event-driven; one 6-hourly job; battery-restriction warnings in the app; B1–B3 |
+| Battery impact evaluated | ⏳ estimated only | event-driven; one 6-hourly job; warnings in the app for battery optimisation and unused-app pausing; B1–B3 |
 | All limitations documented | ✅ | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) |
 
 ✅ done ⏳ waiting for hardware testing ❌ not done

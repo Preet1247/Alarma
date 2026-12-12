@@ -42,8 +42,10 @@ it fresh at the pinned commit and applies the patches on top.
 
 Either use `release/`, or build them yourself (see [Building](#building)).
 
-The APKs in `release/` are signed with a throwaway key that no longer exists. You can install
-them, but a later APK built with a different key needs an uninstall first. If you plan to
+The APKs in `release/` are signed with throwaway keys that no longer exist. You can install
+them, but a later APK built with a different key needs an uninstall first. (Alarma Sync 1.1.0
+has a different key from 1.0.0: if you installed 1.0.0, uninstall it first; only its settings
+are lost.) If you plan to
 update often, build with your own key.
 
 ### 2. Install Gadgetbridge (Alarma) and connect the band
@@ -80,8 +82,11 @@ only on the band or in Gadgetbridge's alarm screen are removed at the first sync
 1. Install `AlarmaSync-*.apk`.
 2. Open it, enter the band's MAC address, tap *Save MAC address*, and switch on **Automatic
    sync**.
-3. Android settings → Apps → Alarma Sync → Battery → **Unrestricted**. If the status screen
-   shows a *Battery* warning, the button below it opens Android's battery optimisation list.
+3. Android settings → Apps → Alarma Sync → Battery → **Unrestricted**, and add Alarma Sync to
+   *Never sleeping apps* too (Settings → Battery → Background usage limits). It only runs in the
+   background, so Samsung would otherwise count it as unused and put it to sleep. If the status
+   screen shows a warning, the button below it opens the right settings page: the battery
+   optimisation list, or Alarma Sync's page where you switch off pausing it when unused.
 4. After a few seconds, the status should show *Gadgetbridge: in sync* and *Last confirmed on
    band* with a time. The *Alarms* table shows each phone alarm and its band slot.
 

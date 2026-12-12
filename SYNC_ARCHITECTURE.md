@@ -41,7 +41,7 @@ location, internet, notification or accessibility permission.
 | `EventReceiver` | `NEXT_ALARM_CLOCK_CHANGED`, boot, app update, time and time-zone changes |
 | `SyncJobService` | JobScheduler: provider content trigger (re-armed after each run), 6-hourly reconcile, re-evaluation of far one-time alarms, reply check after 90 s with retry back-off 5/15/60/360 min, 2-minute retry after a provider read that did not pass the checks |
 | `StatusReceiver` | Gadgetbridge's replies: used only if they match the band MAC and the random ID of the last request, and on Android 14+ come from the Gadgetbridge package the request went to |
-| `Battery` | warns on the status screen when Gadgetbridge is battery optimised or this app is in a restricted standby bucket |
+| `Battery` | warns on the status screen when Gadgetbridge is battery optimised, this app is in a restricted standby bucket, or Android may pause this app when unused |
 | `DebugReceiver` | adb hooks (configure / sync / dump), protected by `android.permission.DUMP` |
 | `MainActivity` | setup, status, per-alarm mapping table, log, share diagnostics |
 

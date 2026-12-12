@@ -23,7 +23,9 @@ notification, or the band vibrating because the phone's alarm notification was m
 3. Gadgetbridge (Alarma): band settings → Developer settings → Intent API → enable *Allow 3rd
    party apps to set alarms* and (for test P1 only) *Allow 3rd party apps to change settings*.
 4. Gadgetbridge battery: Android settings → Apps → Gadgetbridge (Alarma) → Battery →
-   *Unrestricted*. Same for Alarma Sync.
+   *Unrestricted*. Same for Alarma Sync. Settings → Battery → Background usage limits → *Never
+   sleeping apps*: add both. For Alarma Sync, switch off pausing when unused (the app's status
+   screen has a button for it if needed).
 5. Note any alarms already on the band: syncing replaces them.
 
 ## P — protocol (do first)
@@ -90,3 +92,4 @@ only); some expectations differ by mode.
 | S4 | Backups | companion excludes all data from cloud backup and device transfer |
 | S5 | On the phone (Android 14+): `adb shell am broadcast -a nodomain.freeyourgadget.gadgetbridge.action.SYNC_ALARMS_STATUS -n app.alarma.sync/.StatusReceiver --es device <MAC> --es request_id x --es status failed` | app log shows "Ignored status"; status unchanged (unit-tested) |
 | S6 | Diagnostics → *Battery* section, with Gadgetbridge set to *Optimised* | status screen shows the battery warning; after *Unrestricted* it disappears |
+| S7 | Turn "pause app activity if unused" on for Alarma Sync, open the app | status screen shows the warning and button; the button opens that setting; after switching it off the warning disappears |

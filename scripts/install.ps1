@@ -12,5 +12,14 @@ $apks = Get-ChildItem (Join-Path $ReleaseDir "*.apk")
 if (-not $apks) { throw "No APKs in $ReleaseDir" }
 foreach ($apk in $apks) {
     Write-Host "Installing $($apk.Name)"
-    Write-Host (Invoke-Adb install -r $apk.FullName)
+    try {
+        Write-Host (Invoke-Adb install -r $apk.FullName)
+    } catch {
+        if ("$_" -match "INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+            throw ("$($apk.Name) is signed with a different key than the installed copy. " +
+                "Uninstall that app first (for Gadgetbridge, export its data first: see README), " +
+                "then run this script again.`n$_")
+        }
+        throw
+    }
 }

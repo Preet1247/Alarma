@@ -59,8 +59,9 @@ then left as they are.
 
 Band alarms are created as normal (not smart wake-up) alarms. Snooze, volume, vibration pattern
 and sounds are band/phone settings and are not transferred. A snoozed phone alarm does not
-re-arm the band alarm. How Samsung Clock stores a snoozed alarm in its provider was not
-observed; the companion accepts a next ring up to 3 h after an alarm that has already rung as a
+re-arm the band alarm, except in next-alarm mode: there the snooze becomes Android's next alarm,
+so the band alarm moves to the snooze time until the alarm is dismissed. How Samsung Clock stores
+a snoozed alarm in its provider was not observed; the companion accepts a next ring up to 3 h after an alarm that has already rung as a
 snooze, and otherwise holds the band list and retries (section 11).
 
 ## 8. Changes can be delayed
@@ -73,6 +74,12 @@ snooze, and otherwise holds the band list and retries (section 11).
   apps* and *Deep sleeping apps*. The companion warns when Gadgetbridge is battery optimised or
   its own standby bucket is *rare* or *restricted*; Samsung's sleeping-app lists cannot be read
   by apps, so those are not detected.
+* Alarma Sync only runs in the background, which Android and Samsung both treat as "unused":
+  Android 11+ can pause (hibernate) an app that has not been opened for a few months, and
+  Samsung can put unused apps to sleep. A paused or sleeping app receives no broadcasts, so
+  syncing would stop without notice. The app warns when Android may pause it and links to the
+  setting; add both apps to *Never sleeping apps* (Samsung's setting cannot be checked by apps).
+  Opening Alarma Sync now and then also counts as use.
 * If Samsung Clock's provider data does not pass the checks, the companion waits 2 minutes and
   tries again (up to 3 times) before falling back to next-alarm mode, so a change can take a few
   minutes in that case.
@@ -83,7 +90,7 @@ The patches are not in upstream Gadgetbridge. The Alarma build has its own app i
 installed next to the official app, but only one of them should be connected to the band.
 Moving to it means adding the band again with your auth key, or exporting/importing
 Gadgetbridge data. Updating it means rebuilding from the patches; the APKs in `release/` are
-signed with a throwaway key, so a later APK signed with a different key needs an uninstall
+signed with throwaway keys, so a later APK signed with a different key needs an uninstall
 first (export Gadgetbridge data before that).
 
 ## 10. Security notes
